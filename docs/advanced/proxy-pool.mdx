@@ -118,9 +118,16 @@ The inventory is read from the host process first, so on a deployment where the
 panel is reachable from the host no credential-bearing document ever enters the
 sandbox. Where it is not — the panel bound to the Windows loopback while Strix
 runs in WSL is the common case — the read falls back to one `curl` inside the
-sandbox. That path is the one residual exposure: the panel response transits the
-sandbox before it is parsed, although only masked views are ever persisted or
-returned and the raw body is never written anywhere.
+sandbox: the panel response then transits the sandbox before it is parsed,
+although only masked views are ever persisted or returned and the raw body is
+never written anywhere.
+
+**Closing that path.** Publish the panel to the WSL interface with a read-only
+relay bound to that one address and restricted to `GET /api/status`, then point
+`STRIX_PROXY_PANEL_HOST` / `STRIX_PROXY_PANEL_PORT` at it. The host read then
+succeeds and the sandbox fallback never executes. Do not bind the panel itself
+to a wider interface: it has no authentication and answers with proxy
+credentials.
 
 ## When the pool is exhausted
 
