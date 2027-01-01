@@ -1,0 +1,37 @@
+---
+title: "Audited local operator diagnostics"
+description: "Persistent, credential-free records of the loopback panel and TLS checks"
+---
+
+The optional operator-only module `strix.runtime.proxy_lab_audited_diagnostics`
+reuses the SQLite journal from the local proxy diagnostic session.
+It runs one fixed panel or TLS diagnostic, using exactly the restrictions
+of the corresponding standalone diagnostic. There is no agent API,
+inventory, endpoint selection, remote routing, or automated retry.
+
+Use the module's `--help` and the `panel` or `tls` subcommand's help
+for configuration. The required `--audit-dir` must be a pre-existing, private,
+trusted directory; in a container, choose a persistent volume. The existing
+standalone modules continue to work unchanged without this wrapper.
+
+Each invocation creates a distinct `proxy-lab-<session_id>.sqlite3`
+database. It commits the operator's diagnostic start event before
+starting the check. It then commits a finish event with a normalized
+result before returning success. Panel availability is mapped to
+`ok`, an invalid configuration to `invalid_configuration`, an unavailable
+endpoint to `connection_failed`, and an unexpected response to
+`unexpected_response`. TLS results retain the existing probe result codes.
+
+The JSON output includes only a session ID, diagnostic type, and normalized
+result. Neither the database nor the output contains proxy addresses,
+credentials, target ports, response bodies, certificate paths, or raw
+exception text. If audit initialization or the first commit fails, no
+check runs. If the final commit fails, the invocation reports a generic
+audit failure instead of success; an earlier start record may remain.
+A record with no corresponding finish event is incomplete, not evidence
+that the request succeeded.
+
+These logs document only explicit local operator diagnostics; they do not
+document production agent or subagent activity. The operator owns retention
+and backups. SQLite records are not tamper-evident; durability depends on
+the persistent storage and its permissions.
