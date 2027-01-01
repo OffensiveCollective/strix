@@ -275,6 +275,10 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
 
     ``proxy_id`` is the host:port identifier shown by proxy_pool_list.
     The choice is shared with every sub-agent of this scan.
+
+    Args:
+        proxy_id: Proxy identifier as ``host:port``, exactly as returned by
+            proxy_pool_list.
     """
     session = _session(ctx)
     status = await _fetch(session)
@@ -378,6 +382,11 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
 
     Marks the current proxy burned when ``reason`` is ``blocked`` or ``dead``.
     Fails closed once every advertised proxy has been burned.
+
+    Args:
+        reason: Why the proxy is being replaced, recorded in the run report.
+            Use ``blocked`` for a burned egress or ``dead`` when it stops
+            answering.
     """
     session = _session(ctx)
     payload = await rotate_selection(session, reason)
