@@ -95,3 +95,22 @@ def test_status_codes_are_ambient_but_proxy_failures_are_decisive() -> None:
     assert kind_of(BlockSignal.PROXY_REFUSED) is BlockKind.PROXY_FAILURE
     assert kind_of(BlockSignal.PROXY_TIMEOUT) is BlockKind.PROXY_FAILURE
     assert kind_of(BlockSignal.CDN_INTERSTITIAL) is BlockKind.INTERSTITIAL
+
+
+def test_caido_upstream_failure_rotates_immediately() -> None:
+    page = (
+        "<html><head><title>Caido</title></head><body>"
+        "<div class='c-title'>Proxy encountered an unhandled error</div>"
+        "<pre>Caused by: Could not acquire a connection to the database</pre>"
+        "</body></html>"
+    )
+    hit = classify(page)
+
+    assert hit is not None
+    assert hit[0] is BlockSignal.CAIDO_UPSTREAM_FAILURE
+    assert hit[1] is BlockKind.PROXY_FAILURE
+    assert ProxyWatch().observe(page) is BlockSignal.CAIDO_UPSTREAM_FAILURE
+
+
+def test_plain_502_from_a_target_is_not_a_caido_failure() -> None:
+    assert classify("HTTP/1.1 502 Bad Gateway from upstream server") is None

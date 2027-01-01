@@ -61,6 +61,22 @@ def _session(ctx: RunContextWrapper) -> Any:
     return session
 
 
+def _agent_id(ctx: RunContextWrapper) -> str | None:
+    inner = ctx.context if isinstance(ctx.context, dict) else {}
+    agent_id = inner.get("agent_id")
+    return agent_id if isinstance(agent_id, str) and agent_id else None
+
+
+def _record_proxy_event(**fields: Any) -> None:
+    """Best-effort record in run.json; never break a tool call over reporting."""
+    try:
+        from strix.report.state import record_proxy_event  # noqa: PLC0415
+
+        record_proxy_event(**fields)
+    except Exception:  # noqa: BLE001
+        logger.debug("could not record the proxy event", exc_info=True)
+
+
 async def _run(session: Any, *argv: str, timeout: int = _EXEC_TIMEOUT) -> Any:
     try:
         return await session.exec(*argv, shell=False, timeout=timeout)
@@ -275,6 +291,13 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
     history.append({"id": proxy.proxy_id, "event": "selected"})
     state["history"] = history[-100:]
     await _write_state(session, state)
+    _record_proxy_event(
+        event="select",
+        agent_id=_agent_id(ctx),
+        proxy_id=proxy.proxy_id,
+        exit_ip=proxy.exit_ip,
+        reason=None,
+    )
     return json.dumps(
         {
             "active": proxy.proxy_id,
@@ -358,6 +381,13 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     """
     session = _session(ctx)
     payload = await rotate_selection(session, reason)
+    _record_proxy_event(
+        event="rotate",
+        agent_id=_agent_id(ctx),
+        proxy_id=payload.get("active"),
+        exit_ip=payload.get("exit_ip"),
+        reason=reason,
+    )
     return json.dumps(
         payload,
         indent=2,

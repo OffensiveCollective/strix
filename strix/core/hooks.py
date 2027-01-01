@@ -505,6 +505,18 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
                 return
             self._proxy_watch.reset()
             ctx[PROXY_POOL_NOTICE_KEY] = {"exhausted": False, "signal": signal.value, **payload}
+            try:
+                from strix.report.state import record_proxy_event  # noqa: PLC0415
+
+                record_proxy_event(
+                    event="rotate",
+                    agent_id=ctx.get("agent_id") if isinstance(ctx.get("agent_id"), str) else None,
+                    proxy_id=payload.get("active"),
+                    exit_ip=payload.get("exit_ip"),
+                    reason=signal.value,
+                )
+            except Exception:
+                logger.debug("could not record the proxy rotation", exc_info=True)
             logger.info(
                 "Rotated operator pool proxy after %s: %s -> %s",
                 signal.value,

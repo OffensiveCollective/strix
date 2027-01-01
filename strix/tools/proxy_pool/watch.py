@@ -32,8 +32,18 @@ class BlockSignal(StrEnum):
     CDN_INTERSTITIAL = "cdn_interstitial"
     ACCESS_DENIED = "access_denied"
     CAPTCHA = "captcha"
+    CAIDO_UPSTREAM_FAILURE = "caido_upstream_failure"
     PROXY_REFUSED = "proxy_refused"
     PROXY_TIMEOUT = "proxy_timeout"
+
+
+# Caido answers its own proxy failures with an HTML page. The egress is gone even
+# though the sandbox still reaches Caido, so this is decisive on its own.
+_CAIDO_FAILURE = re.compile(
+    r"proxy encountered an unhandled error|caido.*could not acquire a connection"
+    r"|<title>caido</title>[\s\S]{0,4000}(?:unhandled error|could not acquire)",
+    re.I,
+)
 
 
 # A single match is decisive: these bodies are served instead of the resource.
@@ -57,6 +67,8 @@ def classify(output: str) -> tuple[BlockSignal, BlockKind] | None:
     """Return the strongest block signal in ``output``, or ``None``."""
     if not output:
         return None
+    if _CAIDO_FAILURE.search(output):
+        return BlockSignal.CAIDO_UPSTREAM_FAILURE, BlockKind.PROXY_FAILURE
     for signal, pattern in _DECISIVE:
         if pattern.search(output):
             return signal, BlockKind.INTERSTITIAL
@@ -77,6 +89,7 @@ _KINDS: dict[BlockSignal, BlockKind] = {
     BlockSignal.CAPTCHA: BlockKind.INTERSTITIAL,
     BlockSignal.PROXY_REFUSED: BlockKind.PROXY_FAILURE,
     BlockSignal.PROXY_TIMEOUT: BlockKind.PROXY_FAILURE,
+    BlockSignal.CAIDO_UPSTREAM_FAILURE: BlockKind.PROXY_FAILURE,
 }
 
 
@@ -102,7 +115,8 @@ class ProxyWatch:
         stamp = time.monotonic() if now is None else now
         self._events.append((stamp, signal))
         self._events = self._events[-_MAX_EVENTS:]
-        if kind is BlockKind.INTERSTITIAL:
+        # Interstitials and a dead proxy are decisive; a status code is ambient.
+        if kind is not BlockKind.STATUS:
             return signal
         horizon = stamp - self.window_seconds
         recent = [event for at, event in self._events if at >= horizon]

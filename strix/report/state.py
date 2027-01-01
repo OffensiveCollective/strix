@@ -1124,6 +1124,33 @@ def record_tool_call(
     )
 
 
+def record_proxy_event(
+    *,
+    event: str,
+    agent_id: str | None,
+    proxy_id: str | None,
+    exit_ip: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """One egress-proxy change, kept in run.json's ``proxy_pool``.
+
+    Never takes a proxy URL: the report must not carry credentials.
+    """
+    report_state = get_global_report_state()
+    if report_state is None:
+        return
+    report_state.run_record.setdefault("proxy_pool", []).append(
+        {
+            "at": datetime.now(UTC).isoformat(),
+            "event": event,
+            "agent_id": agent_id,
+            "proxy_id": proxy_id,
+            "exit_ip": exit_ip,
+            "reason": reason,
+        }
+    )
+
+
 def record_openrouter_provider(provider: Any, usage: Any) -> None:
     """Tally which upstream provider served a stream, from its final usage chunk.
 
