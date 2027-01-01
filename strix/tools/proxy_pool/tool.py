@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from agents import RunContextWrapper, function_tool
 
+from strix.tools.proxy_pool import caido_upstream
 from strix.tools.proxy_pool.panel_client import (
     PanelError,
     PanelStatus,
@@ -150,7 +151,7 @@ def _profile_body(proxy: ProxyEndpoint) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def _apply(session: Any, proxy: ProxyEndpoint) -> None:
+async def _apply_profile(session: Any, proxy: ProxyEndpoint) -> None:
     """Stage the profile script in the workspace, then install it with sudo."""
     await _run(session, "mkdir", "-p", _STATE_DIR, timeout=10)
     body = _profile_body(proxy).encode("utf-8")
@@ -169,6 +170,36 @@ async def _apply(session: Any, proxy: ProxyEndpoint) -> None:
 
 async def _clear(session: Any) -> None:
     await _run(session, "sudo", "rm", "-f", _PROFILE_PATH, timeout=10)
+
+
+async def _apply(session: Any, proxy: ProxyEndpoint, state: dict[str, Any]) -> dict[str, Any]:
+    """Route the scan through ``proxy``, preferring Caido's upstream proxy.
+
+    Routing at Caido keeps every request in the sitemap. Only when Caido cannot
+    take the upstream do we fall back to pointing the shell profile straight at
+    the operator proxy, which costs the capture but keeps the scan moving.
+    """
+    try:
+        info = await caido_upstream.apply(
+            session, proxy, state.get("caido_upstream_id")
+        )
+    except Exception as error:  # noqa: BLE001 - Caido is optional; fall back deliberately
+        logger.warning("Caido refused the pool upstream: %s", error, exc_info=True)
+        await caido_upstream.clear(
+            session, state.get("caido_upstream_id"), state.get("caido_kind")
+        )
+        state["caido_upstream_id"] = None
+        state["caido_kind"] = None
+        state["caido_error"] = str(error)[:300]
+        await _apply_profile(session, proxy)
+        state["mode"] = "profile"
+        return {"mode": "profile", "caido_error": state["caido_error"]}
+    # With the upstream in place, a stale profile would bypass Caido entirely.
+    await _clear(session)
+    state["mode"] = "caido"
+    state["caido_upstream_id"] = info["upstream_id"]
+    state["caido_kind"] = info["kind"]
+    return info
 
 
 def _find(status: PanelStatus, proxy_id: str) -> ProxyEndpoint:
@@ -235,8 +266,8 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
     if not proxy.alive:
         msg = f"Proxy {proxy_id} is not alive according to the panel"
         raise ProxyPoolError(msg)
-    await _apply(session, proxy)
     state = await _read_state(session)
+    routing = await _apply(session, proxy, state)
     state["active_id"] = proxy.proxy_id
     burned = state.get("burned") or []
     state["burned"] = [item for item in burned if item != proxy.proxy_id]
@@ -249,7 +280,15 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
             "active": proxy.proxy_id,
             "url": proxy.masked_url,
             "exit_ip": proxy.exit_ip,
-            "note": "Shell children started from now on use this proxy.",
+            "routing": routing.get("mode"),
+            "caido_error": routing.get("caido_error"),
+            "note": (
+                "Every request now leaves through this proxy via Caido, so it stays "
+                "in the sitemap."
+                if routing.get("mode") == "caido"
+                else "Caido refused the upstream: shell children now leave directly "
+                "through this proxy and are not captured."
+            ),
         },
         indent=2,
     )
@@ -271,11 +310,16 @@ async def rotate_selection(session: Any, reason: str = "blocked") -> dict[str, A
     chosen = next_candidate(status, burned)
     if chosen is None:
         await _clear(session)
+        await caido_upstream.clear(
+            session, state.get("caido_upstream_id"), state.get("caido_kind")
+        )
         state["active_id"] = None
+        state["caido_upstream_id"] = None
+        state["caido_kind"] = None
         await _write_state(session, state)
         msg = "Every advertised proxy has been used; the pool is exhausted"
         raise ProxyPoolError(msg)
-    await _apply(session, chosen)
+    routing = await _apply(session, chosen, state)
     state["active_id"] = chosen.proxy_id
     history = state.get("history") or []
     history.append({"id": chosen.proxy_id, "event": f"rotated:{reason}", "from": active})
@@ -286,6 +330,8 @@ async def rotate_selection(session: Any, reason: str = "blocked") -> dict[str, A
         "active": chosen.proxy_id,
         "url": chosen.masked_url,
         "exit_ip": chosen.exit_ip,
+        "routing": routing.get("mode"),
+        "caido_error": routing.get("caido_error"),
         "burned": burned,
         "remaining": [
             proxy.proxy_id for proxy in status.alive if proxy.proxy_id not in burned

@@ -108,11 +108,13 @@ def test_state_roundtrip(session: FakeSession) -> None:
     assert state["burned"] == ["b:2"]
 
 
-def test_apply_installs_a_readable_profile_and_cleans_staging(session: FakeSession) -> None:
+def test_apply_profile_installs_a_readable_profile_and_cleans_staging(
+    session: FakeSession,
+) -> None:
     status = parse_status(PANEL)
     proxy = status.proxies[0]
 
-    _run(tool._apply(session, proxy))
+    _run(tool._apply_profile(session, proxy))
 
     assert tool._PROFILE_PATH in session.files
     body = session.files[tool._PROFILE_PATH].decode()
@@ -121,6 +123,19 @@ def test_apply_installs_a_readable_profile_and_cleans_staging(session: FakeSessi
     install = next(argv for argv in session.commands if argv[1] == "install")
     assert "644" in install, "the login shell must be able to read the profile"
     assert tool._STAGING_PATH not in session.files
+
+
+def test_apply_falls_back_to_the_profile_when_caido_refuses(session: FakeSession) -> None:
+    status = parse_status(PANEL)
+    proxy = status.proxies[0]
+    state: dict[str, Any] = {}
+
+    routing = _run(tool._apply(session, proxy, state))
+
+    assert routing["mode"] == "profile"
+    assert "caido_error" in routing, "the fallback must explain why Caido was skipped"
+    assert state["mode"] == "profile"
+    assert tool._PROFILE_PATH in session.files
 
 
 def test_next_candidate_skips_burned_and_dead() -> None:
