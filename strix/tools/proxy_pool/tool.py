@@ -61,7 +61,11 @@ def _session(ctx: RunContextWrapper) -> Any:
 
 
 async def _run(session: Any, *argv: str, timeout: int = _EXEC_TIMEOUT) -> Any:
-    return await session.exec(*argv, shell=False, timeout=timeout)
+    try:
+        return await session.exec(*argv, shell=False, timeout=timeout)
+    except Exception as error:  # noqa: BLE001 - surface a typed, retryable failure
+        msg = "The sandbox did not accept the command; it may still be starting"
+        raise ProxyPoolError(msg) from error
 
 
 async def _panel_url(session: Any) -> str:
@@ -157,6 +161,19 @@ def _find(status: PanelStatus, proxy_id: str) -> ProxyEndpoint:
     raise ProxyPoolError(msg)
 
 
+def next_candidate(
+    status: PanelStatus, burned: list[str]
+) -> ProxyEndpoint | None:
+    """Return the fastest live proxy that is not burned, or ``None``."""
+    candidates = [
+        proxy for proxy in status.alive if proxy.proxy_id not in burned
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda proxy: (proxy.latency_ms is None, proxy.latency_ms or 0))
+    return candidates[0]
+
+
 def _summarize(status: PanelStatus, state: dict[str, Any]) -> dict[str, Any]:
     active = state.get("active_id")
     return {
@@ -235,17 +252,13 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     if active and active not in burned:
         burned.append(active)
     state["burned"] = burned
-    candidates = [
-        proxy for proxy in status.alive if proxy.proxy_id not in burned
-    ]
-    if not candidates:
+    chosen = next_candidate(status, burned)
+    if chosen is None:
         await _clear(session)
         state["active_id"] = None
         await _write_state(session, state)
         msg = "Every advertised proxy has been used; the pool is exhausted"
         raise ProxyPoolError(msg)
-    candidates.sort(key=lambda proxy: (proxy.latency_ms is None, proxy.latency_ms or 0))
-    chosen = candidates[0]
     await _apply(session, chosen)
     state["active_id"] = chosen.proxy_id
     history = state.get("history") or []
