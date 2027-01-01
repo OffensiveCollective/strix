@@ -357,7 +357,7 @@ def test_tls_credentials_stay_out_of_argv_and_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ca = tmp_path / "fixture.pem"
-    ca.touch()
+    ca.write_bytes(b"synthetic ca")
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/curl")
     monkeypatch.setenv("STRIX_PROXY_LAB_USERNAME", _USER)
     monkeypatch.setenv("STRIX_PROXY_LAB_PASSWORD", _PASSWORD)
@@ -376,3 +376,41 @@ def test_tls_credentials_stay_out_of_argv_and_environment(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert check_tls_proxy("socks5h", 12345, 12346, _USER, _PASSWORD, ca) is ProbeResult.OK
+
+
+def test_unreadable_ca_is_invalid_before_curl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca = tmp_path / "fixture.pem"
+    ca.write_bytes(b"synthetic ca")
+
+    def denied(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("fixture")
+
+    def unexpected(_name: str) -> str:
+        pytest.fail("invalid CA must not start curl")
+
+    monkeypatch.setattr(type(ca), "open", denied)
+    monkeypatch.setattr(shutil, "which", unexpected)
+    assert check_tls_proxy("socks5h", 12345, 12346, _USER, _PASSWORD, ca) is (
+        ProbeResult.INVALID_CONFIGURATION
+    )
+
+
+def test_ca_load_error_is_configuration_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca = tmp_path / "invalid.pem"
+    ca.write_bytes(b"invalid PEM fixture")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/curl")
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert kwargs["timeout"] == 10
+        assert command[command.index("--connect-timeout") + 1] == "2"
+        assert command[command.index("--max-time") + 1] == "5"
+        return subprocess.CompletedProcess(command, 77, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert check_tls_proxy("http-connect", 12345, 12346, _USER, _PASSWORD, ca) is (
+        ProbeResult.INVALID_CONFIGURATION
+    )

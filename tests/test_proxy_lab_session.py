@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from strix.runtime import proxy_lab_session as subject
-from strix.runtime.proxy_lab_audit import LabAuditPersistenceError
+from strix.runtime.proxy_lab_audit import LabAuditJournal, LabAuditPersistenceError
 from strix.runtime.proxy_lab_check import PROBE_PATH, ProbeResult
 from strix.runtime.proxy_lab_session import (
+    LabAuditRecord,
     LabHealth,
     LabProxyConfig,
     LabProxyNotReadyError,
@@ -198,9 +199,11 @@ def test_close_invalidates_and_never_rechecks(monkeypatch: pytest.MonkeyPatch) -
         session.require_ready(LabRole.CHILD)
 
 
-def test_audit_is_bounded_and_reports_discarded_records() -> None:
+def test_audit_is_bounded_and_reports_discarded_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(subject, "check_proxy", lambda *_args: ProbeResult.OK)
     session = _session()
-    for _ in range(150):
+    for _ in range(75):
+        session.refresh()
         session.snapshot(LabRole.CHILD)
     audit = session.audit()
     assert len(audit.records) == 128
@@ -266,22 +269,22 @@ def test_persistent_audit_survives_session_and_memory_window(
     monkeypatch.setattr(subject, "check_proxy", lambda *_args: ProbeResult.OK)
     session = _persistent_session(tmp_path)
     view = session.refresh()
-    for _ in range(150):
+    for _ in range(74):
+        session.refresh()
         session.snapshot(LabRole.CHILD)
     session.close()
     session.snapshot(LabRole.PRIMARY)
     db = tmp_path / f"proxy-lab-{view.session_id}.sqlite3"
-    assert session.audit().discarded == 26
+    assert session.audit().discarded == 23
     assert len(session.audit().records) == 128
     del session
     rows = _read_events(db)
-    assert len(rows) == 154
-    assert [row[1] for row in rows] == list(range(1, 155))
+    assert len(rows) == 151
+    assert [row[1] for row in rows] == list(range(1, 152))
     assert {row[0] for row in rows} == {view.session_id}
     assert rows[0][2:] == ("operator", "check_started", "checking", None)
     assert rows[1][2:] == ("operator", "check_finished", "ready", ProbeResult.OK.value)
-    assert rows[-2][2:] == ("operator", "closed", "closed", None)
-    assert rows[-1][2:] == ("primary_lab_participant", "observed", "closed", None)
+    assert rows[-1][2:] == ("operator", "closed", "closed", None)
     assert _USER.encode() not in db.read_bytes()
     assert _PASSWORD.encode() not in db.read_bytes()
     if os.name == "posix":
@@ -299,8 +302,8 @@ def test_persistent_sessions_are_isolated(tmp_path: Path) -> None:
     assert len(list(tmp_path.glob("*.sqlite3"))) == 2
     for session_id in (first_id, second_id):
         rows = _read_events(tmp_path / f"proxy-lab-{session_id}.sqlite3")
-        assert [row[0] for row in rows] == [session_id, session_id]
-        assert [row[1] for row in rows] == [1, 2]
+        assert [row[0] for row in rows] == [session_id]
+        assert [row[1] for row in rows] == [1]
 
 
 def test_missing_audit_directory_is_redacted(tmp_path: Path) -> None:
@@ -325,12 +328,14 @@ def test_missing_database_latches_failure_and_never_recreates(
     db = tmp_path / f"proxy-lab-{view.session_id}.sqlite3"
     moved = tmp_path / "saved.sqlite3"
     db.rename(moved)
+    assert session.snapshot(LabRole.CHILD).ready
     with pytest.raises(LabAuditPersistenceError):
-        session.require_ready(LabRole.CHILD)
+        session.refresh()
+    assert session.snapshot(LabRole.CHILD).health is LabHealth.FAILED
     moved.rename(db)
     with pytest.raises(LabAuditPersistenceError):
         session.refresh()
-    with pytest.raises(LabAuditPersistenceError):
+    with pytest.raises(LabProxyNotReadyError):
         session.require_ready(LabRole.PRIMARY)
     with pytest.raises(LabAuditPersistenceError):
         session.close()
@@ -362,8 +367,8 @@ def test_persistent_audit_concurrent_observations(tmp_path: Path) -> None:
         views = list(executor.map(session.snapshot, [LabRole.CHILD] * 24))
     session.close()
     rows = _read_events(tmp_path / f"proxy-lab-{views[0].session_id}.sqlite3")
-    assert [row[1] for row in rows] == list(range(1, 26))
-    assert all(row[3] == "observed" for row in rows[:-1])
+    assert all(view == views[0] for view in views)
+    assert [row[1] for row in rows] == [1]
     assert rows[-1][3] == "closed"
 
 
@@ -393,7 +398,7 @@ def test_cli_persistent_journal(
     payload = json.loads(captured.out)
     session_id = payload["observations"][0]["session_id"]
     rows = _read_events(tmp_path / f"proxy-lab-{session_id}.sqlite3")
-    assert len(rows) == 5
+    assert len(rows) == 3
     assert rows[-1][3] == "closed"
 
 
@@ -433,7 +438,7 @@ def test_persistence_failure_at_check_completion(
     with pytest.raises(LabAuditPersistenceError):
         session.refresh()
     assert [record.event for record in session.audit().records] == ["check_started"]
-    with pytest.raises(LabAuditPersistenceError):
+    with pytest.raises(LabProxyNotReadyError):
         session.require_ready(LabRole.PRIMARY)
     with pytest.raises(LabAuditPersistenceError):
         session.close()
@@ -470,6 +475,53 @@ def test_real_local_session_with_persistence(
     assert _FIXTURE_PASSWORD not in captured.out
     db = next(tmp_path.glob("*.sqlite3"))
     rows = _read_events(db)
-    assert len(rows) == 5
+    assert len(rows) == 3
     assert rows[-1][3] == "closed"
     assert _FIXTURE_PASSWORD.encode() not in db.read_bytes()
+
+
+def test_fresh_journal_connection_enables_full_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_connect = sqlite3.connect
+    journal = LabAuditJournal(tmp_path, "a" * 32)
+
+    def connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        connection.execute("PRAGMA synchronous=NORMAL")
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with closing(journal._connect()) as connection:
+        assert not connection.in_transaction
+        assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
+
+
+def test_snapshot_does_not_wait_for_pending_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _persistent_session(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    real_append = LabAuditJournal.append
+
+    def append(journal: LabAuditJournal, record: LabAuditRecord) -> None:
+        if record.event == "check_finished":
+            entered.set()
+            assert release.wait(5)
+        real_append(journal, record)
+
+    monkeypatch.setattr(LabAuditJournal, "append", append)
+    monkeypatch.setattr(subject, "check_proxy", lambda *_args: ProbeResult.OK)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(session.refresh)
+        try:
+            assert entered.wait(3)
+            view = executor.submit(session.snapshot, LabRole.CHILD).result(timeout=1)
+            assert view.health is LabHealth.CHECKING
+            assert len(session.audit().records) == 1
+        finally:
+            release.set()
+        assert writer.result(timeout=3).ready
+    assert len(session.audit().records) == 2
+    assert session.snapshot(LabRole.PRIMARY).ready
+    assert len(session.audit().records) == 2

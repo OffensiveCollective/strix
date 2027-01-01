@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 PROBE_PATH = "/strix-proxy-lab-health"
 PROBE_BODY = b"strix-proxy-lab-ok\n"
 _LOOPBACK = "127.0.0.1"
+CURL_CONNECT_TIMEOUT_SECONDS = 2
+CURL_TOTAL_TIMEOUT_SECONDS = 5
+# Total curl time includes connection time; allow time for process startup/exit.
+CURL_PROCESS_TIMEOUT_SECONDS = 10
 
 
 class ProbeResult(StrEnum):
@@ -33,17 +37,17 @@ class ProbeResult(StrEnum):
     UNEXPECTED_RESPONSE = "unexpected_response"
 
 
-def _valid_port(port: int) -> bool:
+def valid_port(port: int) -> bool:
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
-def _valid_credential(value: str) -> bool:
+def valid_credential(value: str) -> bool:
     return (
         1 <= len(value) <= 255 and value.isascii() and all(32 <= ord(char) <= 126 for char in value)
     )
 
 
-def _curl_config(username: str, password: str) -> bytes:
+def curl_config(username: str, password: str) -> bytes:
     # Feed credentials on stdin, not via argv, URLs, or logs.
     escaped = f"{username}:{password}".replace("\\", "\\\\").replace('"', '\\"')
     return f'proxy-user = "{escaped}"\n'.encode("ascii")
@@ -59,11 +63,11 @@ def check_proxy(
     """Check one fixed loopback proxy against one loopback health endpoint."""
     if (
         protocol not in {"http", "socks5"}
-        or not _valid_port(proxy_port)
-        or not _valid_port(target_port)
+        or not valid_port(proxy_port)
+        or not valid_port(target_port)
         or proxy_port == target_port
-        or not _valid_credential(username)
-        or not _valid_credential(password)
+        or not valid_credential(username)
+        or not valid_credential(password)
         or ":" in username
     ):
         return ProbeResult.INVALID_CONFIGURATION
@@ -87,9 +91,9 @@ def check_proxy(
         "--request",
         "GET",
         "--connect-timeout",
-        "2",
+        str(CURL_CONNECT_TIMEOUT_SECONDS),
         "--max-time",
-        "5",
+        str(CURL_TOTAL_TIMEOUT_SECONDS),
         "--max-filesize",
         "256",
         "--max-redirs",
@@ -104,11 +108,11 @@ def check_proxy(
     try:
         completed = subprocess.run(  # noqa: S603 - fixed loopback command and argv
             command,
-            input=_curl_config(username, password),
+            input=curl_config(username, password),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
-            timeout=7,
+            timeout=CURL_PROCESS_TIMEOUT_SECONDS,
             env={"PATH": os.defpath, "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired:
@@ -116,12 +120,14 @@ def check_proxy(
     except OSError:
         return ProbeResult.CONNECTION_FAILED
 
-    return _result_from_curl(completed)
+    return result_from_curl(completed)
 
 
-def _result_from_curl(completed: subprocess.CompletedProcess[bytes]) -> ProbeResult:
+def result_from_curl(completed: subprocess.CompletedProcess[bytes]) -> ProbeResult:
     if completed.returncode == 28:  # curl's operation timeout.
         return ProbeResult.TIMEOUT
+    if completed.returncode == 77:  # curl could not read or load the local CA file.
+        return ProbeResult.INVALID_CONFIGURATION
     if completed.returncode != 0:
         return ProbeResult.CONNECTION_FAILED
     if completed.stdout != PROBE_BODY + b"\n200":

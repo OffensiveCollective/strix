@@ -9,7 +9,7 @@ import sys
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from strix.runtime.proxy_lab_check import _valid_port
+from strix.runtime.proxy_lab_check import valid_port
 
 
 if TYPE_CHECKING:
@@ -55,7 +55,7 @@ def check_panel(port: int) -> PanelCheckResult:
     Never return, retain, or log inventory entries, URLs, credentials, or
     response details. This does not interpret provider-specific status fields.
     """
-    if not _valid_port(port):
+    if not valid_port(port):
         return PanelCheckResult.INVALID_CONFIGURATION
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:

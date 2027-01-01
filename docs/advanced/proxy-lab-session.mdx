@@ -12,12 +12,14 @@ rotation.
 The operator explicitly checks connectivity. Local primary and child lab
 participants receive immutable, credential-free status snapshots. The
 session itself stays with the operator; it is not an agent API or a
-security boundary. Observations do not initiate network traffic. A
+security boundary. Roles are observation labels, not authorization.
+Observations do not initiate network traffic or access the journal. A
 failed, unchecked, checking, expired or closed state blocks the lab
 readiness prerequisite. A previously returned snapshot is historical:
 obtain a fresh observation before a new lab step.
 
-The in-memory audit snapshot records ordered status events and reports
+The in-memory audit snapshot records ordered operator transitions (check start,
+check finish and close), not reads, and reports
 how many older records were discarded after the most recent 128. It
 does not contain credentials or raw exception messages.
 
@@ -25,7 +27,8 @@ For durable local records, pass an existing private directory with
 `--audit-dir` (or `audit_directory=Path(...)` when constructing
 the session). This creates an exclusive SQLite file named
 `proxy-lab-<session_id>.sqlite3` per session. Every event is written
-with a parameterized insert and individually committed before being
+with a parameterized insert and individually committed with connection-local
+`synchronous=FULL` before being
 included in the in-memory snapshot. The table `lab_audit_events`
 contains session ID, sequence, timestamp, role, event, health, and
 result; query by sequence after the process has terminated. The database
@@ -36,13 +39,14 @@ persistent volume when running in a container.
 
 If a configured journal cannot be created or committed, the diagnostic
 fails closed; it does not continue checks or silently replace a missing
-database. A database error is reported without paths, credentials,
+database. Snapshot reads remain in memory; a missing journal is discovered on
+the next write, not a read. A known journal failure invalidates readiness.
+A database error is reported without paths, credentials,
 or raw exception text. A failed initialization may leave an empty file.
 There is no automatic file deletion or database rotation. The operator
 manages retention and backups. These records are not tamper-evident or
 a security boundary and their durability depends on the underlying storage.
-Without the optional directory the existing memory-only behavior is
-unchanged.
+Without the optional directory, transition records exist only in memory.
 
 The optional module `strix.runtime.proxy_lab_session` accepts a single
 loopback protocol and port pair and reads the same credential environment

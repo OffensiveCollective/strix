@@ -1,4 +1,4 @@
-"""Persist one explicit operator-owned loopback diagnostic using the lab journal."""
+"""Persist explicit operator-owned loopback diagnostics using one lab journal."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import time
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -45,36 +46,74 @@ _PANEL_RESULTS = {
 }
 
 
-def _run(
-    directory: Path, kind: DiagnosticKind, check: Callable[[], ProbeResult]
-) -> DiagnosticReport:
-    session_id = uuid4().hex
-    journal = LabAuditJournal(directory, session_id)
-    journal.append(
-        LabAuditRecord(
-            1, time.time(), LabRole.OPERATOR, f"{kind.value}_started", LabHealth.CHECKING, None
+class OperatorDiagnosticSession:
+    """One explicit in-process operator session for multiple local checks."""
+
+    def __init__(self, directory: Path) -> None:
+        self._session_id = uuid4().hex
+        self._journal = LabAuditJournal(directory, self._session_id)
+        self._sequence = 0
+        self._failed = False
+        self._lock = Lock()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    def _append(self, event: str, health: LabHealth, result: ProbeResult | None) -> None:
+        if self._failed:
+            raise LabAuditPersistenceError("Local audit journal is unavailable")
+        try:
+            self._journal.append(
+                LabAuditRecord(
+                    self._sequence + 1, time.time(), LabRole.OPERATOR, event, health, result
+                )
+            )
+        except LabAuditPersistenceError:
+            self._failed = True
+            raise
+        self._sequence += 1
+
+    def _run(self, kind: DiagnosticKind, check: Callable[[], ProbeResult]) -> DiagnosticReport:
+        with self._lock:
+            self._append(f"{kind.value}_started", LabHealth.CHECKING, None)
+            try:
+                result = check()
+            except Exception:  # noqa: BLE001 - never record exception contents
+                result = ProbeResult.CONNECTION_FAILED
+            self._append(
+                f"{kind.value}_finished",
+                LabHealth.READY if result is ProbeResult.OK else LabHealth.FAILED,
+                result,
+            )
+            return DiagnosticReport(self._session_id, kind, result)
+
+    def panel(self, port: int) -> DiagnosticReport:
+        """Check only the fixed local status endpoint."""
+        return self._run(DiagnosticKind.PANEL, lambda: _PANEL_RESULTS[check_panel(port)])
+
+    def tls(
+        self,
+        protocol: str,
+        proxy_port: int,
+        target_port: int,
+        username: str,
+        password: str,
+        ca_file: Path,
+    ) -> DiagnosticReport:
+        """Run one of the two fixed local TLS checks."""
+        kinds = {"http-connect": DiagnosticKind.HTTP_CONNECT, "socks5h": DiagnosticKind.SOCKS5H}
+        if protocol not in kinds:
+            raise ValueError("Invalid local diagnostic protocol")
+        return self._run(
+            kinds[protocol],
+            lambda: check_tls_proxy(protocol, proxy_port, target_port, username, password, ca_file),
         )
-    )
-    try:
-        result = check()
-    except Exception:  # noqa: BLE001 - record only redacted failure, never exception contents
-        result = ProbeResult.CONNECTION_FAILED
-    journal.append(
-        LabAuditRecord(
-            2,
-            time.time(),
-            LabRole.OPERATOR,
-            f"{kind.value}_finished",
-            LabHealth.READY if result is ProbeResult.OK else LabHealth.FAILED,
-            result,
-        )
-    )
-    return DiagnosticReport(session_id, kind, result)
 
 
 def audited_panel(directory: Path, port: int) -> DiagnosticReport:
     """Check only the fixed local status endpoint and record a normalized result."""
-    return _run(directory, DiagnosticKind.PANEL, lambda: _PANEL_RESULTS[check_panel(port)])
+    return OperatorDiagnosticSession(directory).panel(port)
 
 
 def audited_tls(
@@ -87,13 +126,8 @@ def audited_tls(
     ca_file: Path,
 ) -> DiagnosticReport:
     """Run one of the two fixed local TLS diagnostics, never an agent transport."""
-    kinds = {"http-connect": DiagnosticKind.HTTP_CONNECT, "socks5h": DiagnosticKind.SOCKS5H}
-    if protocol not in kinds:
-        raise ValueError("Invalid local diagnostic protocol")
-    return _run(
-        directory,
-        kinds[protocol],
-        lambda: check_tls_proxy(protocol, proxy_port, target_port, username, password, ca_file),
+    return OperatorDiagnosticSession(directory).tls(
+        protocol, proxy_port, target_port, username, password, ca_file
     )
 
 

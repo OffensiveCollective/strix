@@ -31,6 +31,8 @@ _MAX_AUDIT_RECORDS = 128
 
 
 class LabRole(StrEnum):
+    """Observation labels only; not authentication or authorization."""
+
     OPERATOR = "operator"
     PRIMARY = "primary_lab_participant"
     CHILD = "child_lab_participant"
@@ -106,8 +108,8 @@ class LabAuditSnapshot:
 class LabProxySession:
     """In-process operator-owned diagnostic state, not a security sandbox.
 
-    Only the operator retains this object. Pass fresh LabProxyView values to
-    local lab participants; never pass the session object or its credentials.
+    Callers are responsible for keeping the session and credentials private.
+    Views carry role labels, not access control.
     """
 
     def __init__(
@@ -148,25 +150,34 @@ class LabProxySession:
             return LabHealth.STALE
         return self._health
 
-    def _record(self, role: LabRole, event: str) -> None:
-        if self._journal_failed:
-            raise LabAuditPersistenceError("Local audit journal is unavailable")
-        record = LabAuditRecord(
-            self._sequence + 1, time.time(), role, event, self._effective_health(), self._result
-        )
+    def _record(self, event: str, health: LabHealth, result: ProbeResult | None) -> None:
+        # Writers hold _refresh_lock; readers never wait for journal I/O.
+        with self._state_lock:
+            if self._journal_failed:
+                raise LabAuditPersistenceError("Local audit journal is unavailable")
+            record = LabAuditRecord(
+                self._sequence + 1, time.time(), LabRole.OPERATOR, event, health, result
+            )
+        observed_monotonic = time.monotonic()
         if self._journal is not None:
             try:
                 self._journal.append(record)
             except LabAuditPersistenceError:
-                self._journal_failed = True
-                self._result = None
-                self._checked_at = None
-                self._checked_monotonic = None
+                with self._state_lock:
+                    self._journal_failed = True
+                    self._result = None
+                    self._checked_at = None
+                    self._checked_monotonic = None
                 raise
-        if len(self._records) == _MAX_AUDIT_RECORDS:
-            self._discarded += 1
-        self._sequence += 1
-        self._records.append(record)
+        with self._state_lock:
+            if len(self._records) == _MAX_AUDIT_RECORDS:
+                self._discarded += 1
+            self._sequence += 1
+            self._records.append(record)
+            self._health = health
+            self._result = result
+            self._checked_at = record.observed_at_unix if result is not None else None
+            self._checked_monotonic = observed_monotonic if result is not None else None
 
     def _view(self, role: LabRole) -> LabProxyView:
         return LabProxyView(
@@ -179,11 +190,10 @@ class LabProxySession:
         )
 
     def snapshot(self, role: LabRole) -> LabProxyView:
-        """Return a point-in-time, credential-free observation. No network I/O."""
+        """Return an in-memory observation; no network or disk I/O."""
         if not isinstance(role, LabRole):
             raise TypeError("Invalid local laboratory participant role")
         with self._state_lock:
-            self._record(role, "observed")
             return self._view(role)
 
     def require_ready(self, role: LabRole) -> LabProxyView:
@@ -204,7 +214,7 @@ class LabProxySession:
                 self._result = None
                 self._checked_at = None
                 self._checked_monotonic = None
-                self._record(LabRole.OPERATOR, "check_started")
+            self._record("check_started", LabHealth.CHECKING, None)
             try:
                 result = check_proxy(
                     self._config.protocol,
@@ -214,12 +224,9 @@ class LabProxySession:
                 )
             except Exception:  # noqa: BLE001 - fail closed without leaking exception contents
                 result = ProbeResult.CONNECTION_FAILED
+            health = LabHealth.READY if result is ProbeResult.OK else LabHealth.FAILED
+            self._record("check_finished", health, result)
             with self._state_lock:
-                self._result = result
-                self._health = LabHealth.READY if result is ProbeResult.OK else LabHealth.FAILED
-                self._checked_at = time.time()
-                self._checked_monotonic = time.monotonic()
-                self._record(LabRole.OPERATOR, "check_finished")
                 return self._view(LabRole.OPERATOR)
 
     def audit(self) -> LabAuditSnapshot:
@@ -228,15 +235,16 @@ class LabProxySession:
 
     def close(self) -> None:
         """Invalidate the session and release its credential references."""
-        with self._refresh_lock, self._state_lock:
-            if self._health is LabHealth.CLOSED:
-                return
-            self._credentials = None
-            self._health = LabHealth.CLOSED
-            self._result = None
-            self._checked_at = None
-            self._checked_monotonic = None
-            self._record(LabRole.OPERATOR, "closed")
+        with self._refresh_lock:
+            with self._state_lock:
+                if self._health is LabHealth.CLOSED:
+                    return
+                self._credentials = None
+                self._health = LabHealth.CLOSED
+                self._result = None
+                self._checked_at = None
+                self._checked_monotonic = None
+            self._record("closed", LabHealth.CLOSED, None)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

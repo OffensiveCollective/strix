@@ -224,3 +224,43 @@ def test_tls_cli_audits_without_credentials_in_report(
     assert report["result"] == "timeout"
     rows = _read_events(_db(tmp_path, report["session_id"]))
     assert rows[-1][3:] == ("tls_socks5h_finished", "failed", "timeout")
+
+
+def test_diagnostics_share_a_single_explicit_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(subject, "check_panel", lambda _port: PanelCheckResult.AVAILABLE)
+    monkeypatch.setattr(subject, "check_tls_proxy", lambda *_args: ProbeResult.OK)
+    session = subject.OperatorDiagnosticSession(tmp_path)
+    first = session.panel(12345)
+    second = session.tls("socks5h", 12345, 12346, _USER, _PASSWORD, tmp_path / "ca.pem")
+    assert first.session_id == second.session_id == session.session_id
+    assert len(list(tmp_path.glob("*.sqlite3"))) == 1
+    rows = _read_events(_db(tmp_path, session.session_id))
+    assert [row[1] for row in rows] == [1, 2, 3, 4]
+    assert [row[3] for row in rows] == [
+        "panel_availability_started",
+        "panel_availability_finished",
+        "tls_socks5h_started",
+        "tls_socks5h_finished",
+    ]
+
+
+def test_reused_diagnostic_session_latches_journal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = subject.OperatorDiagnosticSession(tmp_path)
+    database = _db(tmp_path, session.session_id)
+    saved = tmp_path / "saved.sqlite3"
+    database.rename(saved)
+
+    def unexpected(_port: int) -> PanelCheckResult:
+        pytest.fail("failed journal must prevent network checks")
+
+    monkeypatch.setattr(subject, "check_panel", unexpected)
+    with pytest.raises(LabAuditPersistenceError):
+        session.panel(12345)
+    saved.rename(database)
+    with pytest.raises(LabAuditPersistenceError):
+        session.panel(12345)
+    assert _read_events(database) == []

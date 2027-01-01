@@ -52,12 +52,18 @@ class LabAuditJournal:
 
     def _connect(self) -> sqlite3.Connection:
         # Never silently create a replacement database if the original disappears.
-        return sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1.0)
+        connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1.0)
+        try:
+            # Synchronous is connection-local and must be set outside a transaction.
+            connection.execute("PRAGMA synchronous=FULL")
+        except sqlite3.Error:
+            connection.close()
+            raise
+        return connection
 
     def append(self, record: LabAuditRecord) -> None:
         try:
             with closing(self._connect()) as connection, connection:
-                connection.execute("PRAGMA synchronous=FULL")
                 connection.execute(
                     """
                     INSERT INTO lab_audit_events

@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from strix.runtime.proxy_lab_check import (
+    CURL_CONNECT_TIMEOUT_SECONDS,
+    CURL_PROCESS_TIMEOUT_SECONDS,
+    CURL_TOTAL_TIMEOUT_SECONDS,
     PROBE_PATH,
     ProbeResult,
-    _curl_config,
-    _result_from_curl,
-    _valid_credential,
-    _valid_port,
+    curl_config,
+    result_from_curl,
+    valid_credential,
+    valid_port,
 )
 
 
@@ -27,9 +30,15 @@ if TYPE_CHECKING:
 def _resolved_ca(ca_file: Path) -> Path | None:
     try:
         path = ca_file.resolve(strict=True)
-        return path if path.is_file() else None
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            if not stream.read(1):
+                return None
     except (OSError, RuntimeError):
         return None
+    else:
+        return path
 
 
 def check_tls_proxy(
@@ -43,15 +52,17 @@ def check_tls_proxy(
     """Probe only https://localhost at the fixed health path, with explicit CA trust.
 
     The proxy must also be on IPv4 loopback. SOCKS5h receives only the fixed
-    localhost hostname. This is a local diagnostic, not an agent transport.
+    localhost hostname, which SOCKS5h resolves on the proxy itself. This only
+    works when the proxy and target share the laboratory network namespace.
+    This is a local diagnostic, not an agent transport.
     """
     if (
         protocol not in {"http-connect", "socks5h"}
-        or not _valid_port(proxy_port)
-        or not _valid_port(target_port)
+        or not valid_port(proxy_port)
+        or not valid_port(target_port)
         or proxy_port == target_port
-        or not _valid_credential(username)
-        or not _valid_credential(password)
+        or not valid_credential(username)
+        or not valid_credential(password)
         or ":" in username
     ):
         return ProbeResult.INVALID_CONFIGURATION
@@ -80,9 +91,9 @@ def check_tls_proxy(
         "--request",
         "GET",
         "--connect-timeout",
-        "2",
+        str(CURL_CONNECT_TIMEOUT_SECONDS),
         "--max-time",
-        "5",
+        str(CURL_TOTAL_TIMEOUT_SECONDS),
         "--max-filesize",
         "256",
         "--max-redirs",
@@ -96,18 +107,18 @@ def check_tls_proxy(
     try:
         completed = subprocess.run(  # noqa: S603 - fixed loopback diagnostic command
             command,
-            input=_curl_config(username, password),
+            input=curl_config(username, password),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
-            timeout=7,
+            timeout=CURL_PROCESS_TIMEOUT_SECONDS,
             env={"PATH": os.defpath, "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired:
         return ProbeResult.TIMEOUT
     except OSError:
         return ProbeResult.CONNECTION_FAILED
-    return _result_from_curl(completed)
+    return result_from_curl(completed)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
