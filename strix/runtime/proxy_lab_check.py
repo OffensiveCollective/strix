@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -47,8 +48,32 @@ def valid_credential(value: str) -> bool:
     )
 
 
-def curl_config(username: str, password: str) -> bytes:
-    # Feed credentials on stdin, not via argv, URLs, or logs.
+@dataclass(frozen=True, slots=True, repr=False)
+class ValidatedProxyCredentials:
+    """Internal immutable credential pair; never include its fields in logs."""
+
+    username: str
+    password: str
+
+    def __post_init__(self) -> None:
+        if (
+            not valid_credential(self.username)
+            or not valid_credential(self.password)
+            or ":" in self.username
+        ):
+            raise ValueError("Invalid local laboratory proxy credentials")
+
+    @classmethod
+    def from_raw(cls, username: str, password: str) -> ValidatedProxyCredentials | None:
+        try:
+            return cls(username, password)
+        except ValueError:
+            return None
+
+
+def curl_config(credentials: ValidatedProxyCredentials) -> bytes:
+    """Serialize a validated pair for curl stdin; never log the returned bytes."""
+    username, password = credentials.username, credentials.password
     escaped = f"{username}:{password}".replace("\\", "\\\\").replace('"', '\\"')
     return f'proxy-user = "{escaped}"\n'.encode("ascii")
 
@@ -61,14 +86,13 @@ def check_proxy(
     password: str,
 ) -> ProbeResult:
     """Check one fixed loopback proxy against one loopback health endpoint."""
+    credentials = ValidatedProxyCredentials.from_raw(username, password)
     if (
         protocol not in {"http", "socks5"}
         or not valid_port(proxy_port)
         or not valid_port(target_port)
         or proxy_port == target_port
-        or not valid_credential(username)
-        or not valid_credential(password)
-        or ":" in username
+        or credentials is None
     ):
         return ProbeResult.INVALID_CONFIGURATION
     executable = shutil.which("curl")
@@ -108,7 +132,7 @@ def check_proxy(
     try:
         completed = subprocess.run(  # noqa: S603 - fixed loopback command and argv
             command,
-            input=curl_config(username, password),
+            input=curl_config(credentials),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,

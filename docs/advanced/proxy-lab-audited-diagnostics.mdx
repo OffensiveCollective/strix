@@ -4,7 +4,7 @@ description: "Persistent, credential-free records of the loopback panel and TLS 
 ---
 
 The optional operator-only module `strix.runtime.proxy_lab_audited_diagnostics`
-reuses the SQLite journal from the local proxy diagnostic session.
+reuses the SQLite journal implementation, not the database of a different session.
 It runs fixed panel or TLS diagnostics, using exactly the restrictions
 of the corresponding standalone diagnostic. There is no agent API,
 inventory, endpoint selection, remote routing, or automated retry.
@@ -17,7 +17,9 @@ standalone modules continue to work unchanged without this wrapper.
 Each CLI invocation creates a distinct `proxy-lab-<session_id>.sqlite3`
 database. In Python, reuse one `OperatorDiagnosticSession` and call its
 `panel` or `tls` methods to record multiple checks with one session ID and
-monotonically increasing sequence numbers. A journal failure latches for that
+monotonically increasing sequence numbers. This correlates diagnostics only;
+it does not unify the independent `LabProxySession`, other operator sessions,
+or separate CLI invocations. A journal failure latches for that
 session and prevents further checks. It commits the operator's diagnostic start event before
 starting the check. It then commits a finish event with a normalized
 result before returning success. Panel availability is mapped to

@@ -35,8 +35,13 @@ def _validate_response(response: http.client.HTTPResponse) -> PanelCheckResult:
         != "application/json"
     ):
         return PanelCheckResult.UNEXPECTED_RESPONSE
-    body = response.read(_MAX_BODY + 1)
-    if len(body) > _MAX_BODY:
+    try:
+        declared = response.getheader("Content-Length")
+        expected_length = int(declared) if declared is not None else None
+        body = response.read(_MAX_BODY + 1)
+    except (ValueError, http.client.IncompleteRead):
+        return PanelCheckResult.UNEXPECTED_RESPONSE
+    if len(body) > _MAX_BODY or (expected_length is not None and len(body) != expected_length):
         return PanelCheckResult.UNEXPECTED_RESPONSE
     try:
         value = json.loads(body)
@@ -54,6 +59,10 @@ def check_panel(port: int) -> PanelCheckResult:
 
     Never return, retain, or log inventory entries, URLs, credentials, or
     response details. This does not interpret provider-specific status fields.
+
+    Verify Content-Length when present. Without a declared length, a valid
+    close-delimited JSON prefix cannot be distinguished from a complete body.
+    Bytes beyond a shorter declared length are not part of the parsed response.
     """
     if not valid_port(port):
         return PanelCheckResult.INVALID_CONFIGURATION

@@ -525,3 +525,35 @@ def test_snapshot_does_not_wait_for_pending_commit(
     assert len(session.audit().records) == 2
     assert session.snapshot(LabRole.PRIMARY).ready
     assert len(session.audit().records) == 2
+
+
+def test_foreign_journal_restore_latches_failure_without_contamination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(subject, "check_proxy", lambda *_args: ProbeResult.OK)
+    first, second = _persistent_session(tmp_path), _persistent_session(tmp_path)
+    first_view, second_view = first.refresh(), second.refresh()
+    first_path = tmp_path / f"proxy-lab-{first_view.session_id}.sqlite3"
+    second_path = tmp_path / f"proxy-lab-{second_view.session_id}.sqlite3"
+    backup = tmp_path / "saved.sqlite3"
+    first_path.rename(backup)
+    shutil.copyfile(second_path, first_path)
+    foreign_rows = _read_events(second_path)
+
+    def unexpected(*_args: object) -> ProbeResult:
+        pytest.fail("foreign audit journal must prevent network checks")
+
+    monkeypatch.setattr(subject, "check_proxy", unexpected)
+    with pytest.raises(LabAuditPersistenceError, match="session mismatch"):
+        first.refresh()
+    assert first.snapshot(LabRole.PRIMARY).health is LabHealth.FAILED
+    assert _read_events(first_path) == foreign_rows
+    with closing(sqlite3.connect(first_path)) as connection:
+        assert connection.execute("SELECT session_id FROM lab_audit_metadata").fetchall() == [
+            (second_view.session_id,)
+        ]
+    first_path.unlink()
+    backup.rename(first_path)
+    with pytest.raises(LabAuditPersistenceError):
+        first.refresh()
+    assert len(_read_events(first_path)) == 2

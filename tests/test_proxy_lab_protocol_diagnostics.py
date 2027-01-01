@@ -34,7 +34,12 @@ _LOOPBACK = "127.0.0.1"
 
 @contextmanager
 def _panel(
-    body: bytes, status: int = 200, content_type: str = "application/json"
+    body: bytes,
+    status: int = 200,
+    content_type: str = "application/json",
+    *,
+    declared_length: int | None = None,
+    include_length: bool = True,
 ) -> Iterator[tuple[int, list[str]]]:
     hits: list[str] = []
 
@@ -43,7 +48,9 @@ def _panel(
             hits.append(self.path)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            if include_length:
+                length = len(body) if declared_length is None else declared_length
+                self.send_header("Content-Length", str(length))
             if status == 302:
                 self.send_header("Location", "/never-follow")
             self.end_headers()
@@ -413,4 +420,33 @@ def test_ca_load_error_is_configuration_failure(
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert check_tls_proxy("http-connect", 12345, 12346, _USER, _PASSWORD, ca) is (
         ProbeResult.INVALID_CONFIGURATION
+    )
+
+
+def test_panel_rejects_truncated_declared_body() -> None:
+    with _panel(b"{}", declared_length=10) as (port, hits):
+        assert check_panel(port) is PanelCheckResult.UNEXPECTED_RESPONSE
+    assert hits == ["/api/status"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [(b"{}", PanelCheckResult.AVAILABLE), (b"{", PanelCheckResult.UNEXPECTED_RESPONSE)],
+)
+def test_panel_close_delimited_body_without_length(body: bytes, expected: PanelCheckResult) -> None:
+    with _panel(body, include_length=False) as (port, hits):
+        assert check_panel(port) is expected
+    assert hits == ["/api/status"]
+
+
+def test_tls_null_ca_path_is_invalid_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(_name: str) -> str:
+        pytest.fail("invalid CA path must not start curl")
+
+    monkeypatch.setattr(shutil, "which", unexpected)
+    assert (
+        check_tls_proxy("socks5h", 12345, 12346, _USER, _PASSWORD, tmp_path / "bad\x00.pem")
+        is ProbeResult.INVALID_CONFIGURATION
     )

@@ -264,3 +264,24 @@ def test_reused_diagnostic_session_latches_journal_failure(
     with pytest.raises(LabAuditPersistenceError):
         session.panel(12345)
     assert _read_events(database) == []
+
+
+def test_invalid_tls_protocol_creates_no_journal(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Invalid local diagnostic protocol"):
+        subject.audited_tls(
+            tmp_path, "invalid", 12345, 12346, _USER, _PASSWORD, tmp_path / "ca.pem"
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_audited_tls_null_ca_path_is_invalid_configuration(tmp_path: Path) -> None:
+    report = subject.audited_tls(
+        tmp_path, "socks5h", 12345, 12346, _USER, _PASSWORD, tmp_path / "bad\x00.pem"
+    )
+    assert report.result is ProbeResult.INVALID_CONFIGURATION
+    rows = _read_events(_db(tmp_path, report.session_id))
+    assert rows[-1][3:] == (
+        "tls_socks5h_finished",
+        "failed",
+        ProbeResult.INVALID_CONFIGURATION.value,
+    )

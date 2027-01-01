@@ -46,8 +46,21 @@ _PANEL_RESULTS = {
 }
 
 
+_TLS_KINDS = {"http-connect": DiagnosticKind.HTTP_CONNECT, "socks5h": DiagnosticKind.SOCKS5H}
+
+
+def _tls_kind(protocol: str) -> DiagnosticKind:
+    try:
+        return _TLS_KINDS[protocol]
+    except KeyError:
+        raise ValueError("Invalid local diagnostic protocol") from None
+
+
 class OperatorDiagnosticSession:
-    """One explicit in-process operator session for multiple local checks."""
+    """Correlate multiple local checks within one explicit in-process session.
+
+    Independent from LabProxySession and other operator or CLI sessions.
+    """
 
     def __init__(self, directory: Path) -> None:
         self._session_id = uuid4().hex
@@ -102,11 +115,8 @@ class OperatorDiagnosticSession:
         ca_file: Path,
     ) -> DiagnosticReport:
         """Run one of the two fixed local TLS checks."""
-        kinds = {"http-connect": DiagnosticKind.HTTP_CONNECT, "socks5h": DiagnosticKind.SOCKS5H}
-        if protocol not in kinds:
-            raise ValueError("Invalid local diagnostic protocol")
         return self._run(
-            kinds[protocol],
+            _tls_kind(protocol),
             lambda: check_tls_proxy(protocol, proxy_port, target_port, username, password, ca_file),
         )
 
@@ -126,6 +136,7 @@ def audited_tls(
     ca_file: Path,
 ) -> DiagnosticReport:
     """Run one of the two fixed local TLS diagnostics, never an agent transport."""
+    _tls_kind(protocol)  # Reject invalid input before creating a journal.
     return OperatorDiagnosticSession(directory).tls(
         protocol, proxy_port, target_port, username, password, ca_file
     )

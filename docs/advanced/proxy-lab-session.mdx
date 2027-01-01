@@ -31,7 +31,9 @@ with a parameterized insert and individually committed with connection-local
 `synchronous=FULL` before being
 included in the in-memory snapshot. The table `lab_audit_events`
 contains session ID, sequence, timestamp, role, event, health, and
-result; query by sequence after the process has terminated. The database
+result; query by sequence after the process has terminated. A singleton metadata
+row binds the journal to its original session ID; each append verifies that ID
+in the write transaction, rejecting an unrelated restored database. The database
 retains events beyond the 128-entry memory window. The file is created
 with owner-only mode where supported; on Windows, permissions depend on
 the directory ACL. Use a private, trusted directory, preferably a

@@ -10,7 +10,9 @@ They do not change the existing HTTP and SOCKS5 health check or session.
 
 The module `strix.runtime.proxy_lab_panel` accepts a single loopback port and
 makes one GET request to `/api/status`. It checks for a successful, bounded
-JSON object and prints only a fixed availability result. It does not expose
+JSON object and prints only a fixed availability result. When Content-Length
+is present, the parsed body length must match it. Without a declared length,
+a valid close-delimited JSON prefix cannot be identified as truncated. It does not expose
 response contents, inventory, credentials, addresses, or selection operations.
 It does not interpret a provider-specific schema or follow redirects.
 The Docker tests use a synthetic panel endpoint, not a deployed panel.

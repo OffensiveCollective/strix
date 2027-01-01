@@ -16,9 +16,9 @@ from strix.runtime.proxy_lab_check import (
     CURL_TOTAL_TIMEOUT_SECONDS,
     PROBE_PATH,
     ProbeResult,
+    ValidatedProxyCredentials,
     curl_config,
     result_from_curl,
-    valid_credential,
     valid_port,
 )
 
@@ -35,7 +35,7 @@ def _resolved_ca(ca_file: Path) -> Path | None:
         with path.open("rb") as stream:
             if not stream.read(1):
                 return None
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
     else:
         return path
@@ -56,14 +56,13 @@ def check_tls_proxy(
     works when the proxy and target share the laboratory network namespace.
     This is a local diagnostic, not an agent transport.
     """
+    credentials = ValidatedProxyCredentials.from_raw(username, password)
     if (
         protocol not in {"http-connect", "socks5h"}
         or not valid_port(proxy_port)
         or not valid_port(target_port)
         or proxy_port == target_port
-        or not valid_credential(username)
-        or not valid_credential(password)
-        or ":" in username
+        or credentials is None
     ):
         return ProbeResult.INVALID_CONFIGURATION
     ca_path = _resolved_ca(ca_file)
@@ -107,7 +106,7 @@ def check_tls_proxy(
     try:
         completed = subprocess.run(  # noqa: S603 - fixed loopback diagnostic command
             command,
-            input=curl_config(username, password),
+            input=curl_config(credentials),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
