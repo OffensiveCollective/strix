@@ -135,3 +135,43 @@ def test_unexpected_state_and_ip_values_are_dropped() -> None:
 def test_load_bearing_tokens_survive() -> None:
     assert parse_status({"proxies": [], "live": {}, "state": "on"}).state == "on"
     assert parse_status({"proxies": [], "live": {}, "state": "off"}).state == "off"
+
+
+@pytest.mark.parametrize("state", ["fixture-state", "enabled", "unknown-value", "ON ", ""])
+def test_state_outside_the_contract_is_rejected(state: str) -> None:
+    assert parse_status({"proxies": [], "live": {}, "state": state}).state == "unknown"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["fe80::1%eth0", "10.0.0.1/24", "999.1.1.1", "not-an-ip", "  "],
+)
+def test_malformed_ip_values_are_rejected(value: str) -> None:
+    assert parse_status({"proxies": [], "live": {}, "exit_ip": value}).exit_ip is None
+
+
+def test_ipv6_exit_ip_is_accepted() -> None:
+    status = parse_status({"proxies": [], "live": {}, "exit_ip": "2001:db8::1"})
+
+    assert status.exit_ip == "2001:db8::1"
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        "not a url",
+        "file:///etc/passwd",
+        "socks5://host-without-port",
+        "socks5://192.0.2.10:99999",
+    ],
+)
+def test_current_outside_the_proxy_contract_is_dropped(current: str) -> None:
+    assert parse_status({"proxies": [], "live": {}, "current": current}).current_masked is None
+
+
+def test_current_with_credentials_is_masked_not_dropped() -> None:
+    status = parse_status(
+        {"proxies": [], "live": {}, "current": "socks5://u:p@192.0.2.10:1080"}
+    )
+
+    assert status.current_masked == "socks5://192.0.2.10:1080"

@@ -506,6 +506,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
                 self._proxy_watch.reset()
                 return
             from strix.tools.proxy_pool.tool import (  # noqa: PLC0415
+                PoolExhaustedError,
                 ProxyPoolError,
                 resolve_caido_client,
                 rotate_selection,
@@ -517,28 +518,24 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
                 self._proxy_watch.reset()
                 return
             try:
-                payload = await rotate_selection(session, f"block:{signal.value}", client)
-            except ProxyPoolError:
+                payload = await rotate_selection(
+                    session,
+                    f"block:{signal.value}",
+                    client,
+                    ctx.get("agent_id") if isinstance(ctx.get("agent_id"), str) else None,
+                )
+            except PoolExhaustedError:
+                # rotate_selection already wrote the exhausted event; only the
+                # agent-facing notice is left to do here.
                 ctx[PROXY_POOL_NOTICE_KEY] = {
                     "exhausted": True,
                     "signal": signal.value,
                 }
-                try:
-                    from strix.report.state import record_proxy_event  # noqa: PLC0415
-
-                    record_proxy_event(
-                        event="exhausted",
-                        agent_id=(
-                            ctx.get("agent_id")
-                            if isinstance(ctx.get("agent_id"), str)
-                            else None
-                        ),
-                        proxy_id=None,
-                        exit_ip=None,
-                        reason=signal.value,
-                    )
-                except Exception:
-                    logger.debug("could not record the pool exhaustion", exc_info=True)
+                self._proxy_watch.reset()
+                return
+            except ProxyPoolError:
+                # A panel or Caido problem is not exhaustion; leave the pool as
+                # it is and let the next block signal try again.
                 self._proxy_watch.reset()
                 return
             self._proxy_watch.reset()

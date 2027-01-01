@@ -84,8 +84,15 @@ def session() -> FakeSession:
 
 
 @pytest.fixture(autouse=True)
-def _reset_pool_state() -> None:
+def _reset_pool_state(monkeypatch: pytest.MonkeyPatch) -> None:
     tool._ACTIVE_SESSIONS.clear()
+    # Force the sandbox inventory path so these tests never touch a real panel.
+    from strix.tools.proxy_pool import panel_client
+
+    def _unreachable(*_args: Any, **_kwargs: Any) -> Any:
+        raise panel_client.PanelUnavailableError("no panel in tests")
+
+    monkeypatch.setattr(tool, "PanelClient", _unreachable)
 
 
 def test_fetch_reads_the_panel_from_inside_the_sandbox(session: FakeSession) -> None:
@@ -178,3 +185,76 @@ def test_missing_sandbox_session_fails_closed() -> None:
 
     with pytest.raises(tool.ProxyPoolError):
         tool._session(Ctx())
+
+
+def test_state_with_unexpected_content_is_sanitized() -> None:
+    cleaned = tool._sanitize_state(
+        {
+            "active_id": "socks5://u:p@192.0.2.10:1080",
+            "burned": ["192.0.2.11:3128", "not-an-id", 7],
+            "history": [{"id": "192.0.2.11:3128", "event": "selected"}, {"bad": True}],
+            "mode": "profile",
+            "caido_upstream_id": "../etc",
+            "caido_kind": "http",
+            "injected": "ignore",
+        }
+    )
+
+    assert cleaned["active_id"] is None, "a URL is not a proxy id"
+    assert cleaned["burned"] == ["192.0.2.11:3128"]
+    assert cleaned["history"] == [{"id": "192.0.2.11:3128", "event": "selected"}]
+    assert "mode" not in cleaned, "profile is no longer a routing mode"
+    assert "caido_upstream_id" not in cleaned
+    assert cleaned["caido_kind"] == "http"
+    assert "injected" not in cleaned
+
+
+def test_exhaustion_raises_a_distinct_error_and_records_it(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    burned_state = {
+        "active_id": "192.0.2.10:1080",
+        "burned": ["192.0.2.11:3128", "192.0.2.12:1080"],
+        "history": [],
+    }
+    session.files[tool._STATE_PATH] = json.dumps(burned_state).encode()
+
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(tool, "_record", lambda *args: recorded.append({"args": args}))
+
+    async def _clear(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(tool.caido_upstream, "clear", _clear)
+
+    with pytest.raises(tool.PoolExhaustedError):
+        run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
+
+    assert recorded and recorded[0]["args"][0] == "exhausted"
+    state = run(tool._read_state(session))
+    assert state["active_id"] is None
+    assert state["mode"] == "direct", "only claim direct egress when Caido confirmed"
+    assert not tool.pool_is_active(session)
+
+
+def test_exhaustion_marks_routing_unverified_when_caido_cannot_clear(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.files[tool._STATE_PATH] = json.dumps(
+        {
+            "active_id": "192.0.2.10:1080",
+            "burned": ["192.0.2.11:3128", "192.0.2.12:1080"],
+            "history": [],
+        }
+    ).encode()
+    monkeypatch.setattr(tool, "_record", lambda *args: None)
+
+    async def _clear(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(tool.caido_upstream, "clear", _clear)
+
+    with pytest.raises(tool.PoolExhaustedError):
+        run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
+
+    assert run(tool._read_state(session))["mode"] == "unverified"

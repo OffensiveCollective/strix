@@ -67,3 +67,29 @@ def test_no_report_state_is_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
     report_state.record_proxy_event(
         event="select", agent_id="a", proxy_id="192.0.2.10:1080", exit_ip=None, reason=None
     )
+
+
+@pytest.mark.parametrize("reason", ["arbitrary text", "blocked ", "BLOCKED", "x" * 80])
+def test_reason_outside_the_contract_is_dropped(report: _FakeReport, reason: str) -> None:
+    report_state.record_proxy_event(
+        event="rotate", agent_id="a", proxy_id="192.0.2.10:1080", exit_ip=None, reason=reason
+    )
+
+    assert report.run_record["proxy_pool"][0]["reason"] is None  # type: ignore[index]
+
+
+@pytest.mark.parametrize("reason", ["blocked", "dead", "block:http_403", "block:caido_upstream_failure"])
+def test_contract_reasons_survive(report: _FakeReport, reason: str) -> None:
+    report_state.record_proxy_event(
+        event="rotate", agent_id="a", proxy_id="192.0.2.10:1080", exit_ip=None, reason=reason
+    )
+
+    assert report.run_record["proxy_pool"][0]["reason"] == reason  # type: ignore[index]
+
+
+def test_exhausted_event_is_recorded(report: _FakeReport) -> None:
+    report_state.record_proxy_event(
+        event="exhausted", agent_id="a", proxy_id=None, exit_ip=None, reason=None
+    )
+
+    assert report.run_record["proxy_pool"][0]["event"] == "exhausted"  # type: ignore[index]

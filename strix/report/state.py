@@ -1127,6 +1127,17 @@ def record_tool_call(
 _PROXY_EVENTS = frozenset({"select", "rotate", "exhausted"})
 _PROXY_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _PROXY_ID = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
+_PROXY_REASONS = frozenset({"blocked", "dead"})
+_PROXY_BLOCK_REASON = re.compile(r"^block:[a-z0-9_]{1,32}$")
+
+
+def _safe_reason(reason: object) -> str | None:
+    """Return a reason from the closed set this report understands."""
+    if not isinstance(reason, str):
+        return None
+    if reason in _PROXY_REASONS or _PROXY_BLOCK_REASON.match(reason):
+        return reason
+    return None
 
 
 def record_proxy_event(
@@ -1151,7 +1162,7 @@ def record_proxy_event(
     safe_proxy = (
         proxy_id if isinstance(proxy_id, str) and _PROXY_ID.match(proxy_id) else None
     )
-    safe_reason = reason if isinstance(reason, str) and _PROXY_TOKEN.match(reason) else None
+    safe_reason = _safe_reason(reason)
     safe_exit: str | None = None
     if isinstance(exit_ip, str):
         try:

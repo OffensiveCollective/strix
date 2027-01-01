@@ -114,6 +114,23 @@ Entries never contain a proxy URL, so a shared report does not leak credentials.
 The panel request is sent with `--noproxy *`: the sandbox sets `http_proxy` to
 Caido, and routing the inventory through a proxy returns non-JSON bodies.
 
+The inventory is read from the host process first, so on a deployment where the
+panel is reachable from the host no credential-bearing document ever enters the
+sandbox. Where it is not — the panel bound to the Windows loopback while Strix
+runs in WSL is the common case — the read falls back to one `curl` inside the
+sandbox. That path is the one residual exposure: the panel response transits the
+sandbox before it is parsed, although only masked views are ever persisted or
+returned and the raw body is never written anywhere.
+
+## When the pool is exhausted
+
+When every advertised proxy has been burned the upstream is removed and the scan
+continues on direct egress. The state records `mode: "direct"` only when Caido
+confirmed the removal, and `mode: "unverified"` when it did not, so the run
+report never claims a routing state that was not observed. One `exhausted` event
+is written to `run.json` by the rotation itself, whichever caller triggered it,
+and the agent receives a notice saying the pool is spent.
+
 ## Sandbox state
 
 The selection lives in `/workspace/.strix-proxy-pool/state.json`:
@@ -141,6 +158,8 @@ configuration, on the host, and are never written inside the sandbox.
   the tools fail with a clear error; they never invent a proxy.
 - **No direct-egress fallback.** If Caido cannot take the upstream the tools
   refuse to apply the proxy rather than silently leaving from another address.
+- **Pool exhaustion is the one exception**, and it is reported: the scan
+  continues on direct egress, `run.json` records it, and the agent is told.
 - **Prompt caching and session state.** Rotating changes the source IP, so the
   target may invalidate a session. Re-authenticate after a rotation if the
   engagement depends on it.

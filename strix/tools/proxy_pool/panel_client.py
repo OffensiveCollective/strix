@@ -33,7 +33,8 @@ MAX_BODY_BYTES = 2_000_000
 STATUS_PATH = "/api/status"
 
 _CREDENTIALS = re.compile(r"//[^/@]*@")
-_STATE_TOKEN = re.compile(r"^[a-z][a-z_]{0,31}$")
+_ALLOWED_STATES = frozenset({"on", "off"})
+_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
 class PanelError(RuntimeError):
@@ -54,25 +55,55 @@ def mask_proxy_url(url: str) -> str:
 
 
 def safe_state(value: object) -> str:
-    """Return a short lowercase panel state, or ``unknown``.
+    """Return the panel egress state, or ``unknown``.
 
-    The panel document is external input. Anything that is not a plain status
-    token is discarded rather than copied into a report or a tool result, where
-    an unexpected string could carry more than it should.
+    The panel document is external input, so the field is matched against the
+    two states the contract defines. A string that merely *looks* like a token
+    is not enough: an unexpected value must not reach a report or a tool result.
     """
-    if isinstance(value, str) and _STATE_TOKEN.match(value):
+    if isinstance(value, str) and value in _ALLOWED_STATES:
         return value
     return "unknown"
 
 
 def safe_ip(value: object) -> str | None:
-    """Return ``value`` only when it parses as an IP address."""
+    """Return ``value`` only when it is a plain IP address.
+
+    Addresses carrying a scope identifier (``fe80::1%eth0``) are rejected: the
+    contract is an exit IP, and a suffix means the value came from somewhere
+    else.
+    """
     if not isinstance(value, str):
         return None
+    candidate = value.strip()
+    if not candidate or "%" in candidate:
+        return None
     try:
-        return str(ipaddress.ip_address(value.strip()))
+        return str(ipaddress.ip_address(candidate))
     except ValueError:
         return None
+
+
+def safe_proxy_url(value: object) -> str | None:
+    """Return a masked proxy URL, or ``None`` when the value is not one.
+
+    The panel is expected to advertise ``scheme://user:pass@host:port``. Anything
+    that does not parse with an allowed scheme, a host and a port is dropped
+    rather than copied into a result.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    parts = urlsplit(value)
+    if parts.scheme not in _PROXY_SCHEMES or not parts.hostname:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if not port or not 1 <= port <= 65535:
+        return None
+    masked = mask_proxy_url(value)
+    return None if _CREDENTIALS.search(masked) else masked
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,14 +197,9 @@ def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> Pa
             )
         )
 
-    current = payload.get("current")
-    masked_current = mask_proxy_url(current) if isinstance(current, str) and current else None
     return PanelStatus(
         state=safe_state(payload.get("state")),
-        # Masking is not enough on its own: drop anything still credential-shaped.
-        current_masked=(
-            masked_current if masked_current and not _CREDENTIALS.search(masked_current) else None
-        ),
+        current_masked=safe_proxy_url(payload.get("current")),
         exit_ip=_coerce_ip(payload.get("exit_ip")),
         proxies=tuple(proxies),
         fetched_at_unix=time.time() if fetched_at_unix is None else fetched_at_unix,

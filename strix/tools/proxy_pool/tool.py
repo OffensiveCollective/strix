@@ -12,9 +12,11 @@ egress the operator did not choose.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from agents import RunContextWrapper, function_tool
 from strix.tools.proxy_pool import caido_upstream
 from strix.tools.proxy_pool.panel_client import (
     PanelError,
+    PanelClient,
     PanelStatus,
     ProxyEndpoint,
     parse_status,
@@ -42,6 +45,10 @@ _PANEL_TIMEOUT = "12"
 
 class ProxyPoolError(RuntimeError):
     """The pool selection could not be read or applied."""
+
+
+class PoolExhaustedError(ProxyPoolError):
+    """Every advertised proxy has been burned."""
 
 
 # Sessions that currently have a pool proxy applied. The block watcher checks
@@ -129,6 +136,19 @@ async def _panel_url(session: Any) -> str:
 
 
 async def _fetch(session: Any) -> PanelStatus:
+    """Read the panel, preferring the host so credentials do not cross the sandbox.
+
+    When the panel is reachable from the host process nothing with a credential
+    ever enters the sandbox. Where it is not — the panel bound to the Windows
+    loopback while Strix runs in WSL is the common case — the inventory has to
+    be read from inside, and the masked-only views and the never-persisted raw
+    body are what keep that path contained.
+    """
+    try:
+        return await asyncio.to_thread(PanelClient(timeout=5).fetch)
+    except PanelError:
+        logger.debug("panel not reachable from the host; reading it from the sandbox")
+
     url = await _panel_url(session)
     # The panel is local to this machine: never route it through the sandbox's
     # HTTP proxy (Caido, then the operator pool), which would mangle or block
@@ -161,25 +181,75 @@ async def _fetch(session: Any) -> PanelStatus:
         raise ProxyPoolError(msg) from error
 
 
+_MAX_BURNED = 128
+_MAX_HISTORY = 100
+_STATE_MODES = frozenset({"caido", "direct", "unverified"})
+_STATE_KINDS = frozenset({"socks", "http"})
+_PROXY_ID_SHAPE = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
+_UPSTREAM_ID_SHAPE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _sanitize_state(raw: object) -> dict[str, Any]:
+    """Keep only the state fields the pool understands, with the right shapes.
+
+    The state file lives in the sandbox, so anything reading it must treat it as
+    untrusted: an unexpected key or value is dropped rather than carried into a
+    later decision or a report.
+    """
+    if not isinstance(raw, dict):
+        return {"active_id": None, "burned": [], "history": []}
+    active = raw.get("active_id")
+    burned: list[str] = []
+    raw_burned = raw.get("burned")
+    if isinstance(raw_burned, list):
+        for item in raw_burned:
+            if isinstance(item, str) and _PROXY_ID_SHAPE.match(item) and item not in burned:
+                burned.append(item)
+            if len(burned) >= _MAX_BURNED:
+                break
+    history: list[dict[str, Any]] = []
+    raw_history = raw.get("history")
+    if isinstance(raw_history, list):
+        for entry in raw_history[-_MAX_HISTORY:]:
+            if not isinstance(entry, dict):
+                continue
+            proxy_id = entry.get("id")
+            event = entry.get("event")
+            if not isinstance(proxy_id, str) or not _PROXY_ID_SHAPE.match(proxy_id):
+                continue
+            if not isinstance(event, str) or not event[:32]:
+                continue
+            history.append({"id": proxy_id, "event": event[:32]})
+    state: dict[str, Any] = {
+        "active_id": active if isinstance(active, str) and _PROXY_ID_SHAPE.match(active) else None,
+        "burned": burned,
+        "history": history,
+    }
+    mode = raw.get("mode")
+    if isinstance(mode, str) and mode in _STATE_MODES:
+        state["mode"] = mode
+    kind = raw.get("caido_kind")
+    if isinstance(kind, str) and kind in _STATE_KINDS:
+        state["caido_kind"] = kind
+    upstream = raw.get("caido_upstream_id")
+    if isinstance(upstream, str) and _UPSTREAM_ID_SHAPE.match(upstream):
+        state["caido_upstream_id"] = upstream
+    return state
+
+
 async def _read_state(session: Any) -> dict[str, Any]:
     result = await _run(session, "cat", _STATE_PATH, timeout=10)
     if not result.ok():
         return {"active_id": None, "burned": [], "history": []}
     try:
-        state = json.loads(result.stdout.decode("utf-8", "replace"))
+        return _sanitize_state(json.loads(result.stdout.decode("utf-8", "replace")))
     except ValueError:
         return {"active_id": None, "burned": [], "history": []}
-    if not isinstance(state, dict):
-        return {"active_id": None, "burned": [], "history": []}
-    state.setdefault("active_id", None)
-    state.setdefault("burned", [])
-    state.setdefault("history", [])
-    return state
 
 
 async def _write_state(session: Any, state: dict[str, Any]) -> None:
     await _run(session, "mkdir", "-p", _STATE_DIR, timeout=10)
-    body = json.dumps(state, indent=2, sort_keys=True).encode("utf-8")
+    body = json.dumps(_sanitize_state(state), indent=2, sort_keys=True).encode("utf-8")
     await session.write(Path(_STATE_PATH), io.BytesIO(body))
 
 
@@ -246,7 +316,9 @@ def _summarize(status: PanelStatus, state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def rotate_selection(session: Any, reason: str = "blocked", client: Any = None) -> dict[str, Any]:
+async def rotate_selection(
+    session: Any, reason: str = "blocked", client: Any = None, agent_id: str | None = None
+) -> dict[str, Any]:
     """Burn the active proxy and apply the next live one.
 
     Shared by the ``proxy_pool_rotate`` tool and the automatic block watcher.
@@ -262,13 +334,21 @@ async def rotate_selection(session: Any, reason: str = "blocked", client: Any = 
     chosen = next_candidate(status, burned)
     if chosen is None:
         clear_pool_active(session)
-        await caido_upstream.clear(client, state.get("caido_upstream_id"), state.get("caido_kind"))
+        removed = await caido_upstream.clear(
+            client, state.get("caido_upstream_id"), state.get("caido_kind")
+        )
         state["active_id"] = None
         state["caido_upstream_id"] = None
         state["caido_kind"] = None
+        # Only claim direct egress when Caido confirmed the upstream is gone.
+        state["mode"] = "direct" if removed else "unverified"
         await _write_state(session, state)
-        msg = "Every advertised proxy has been used; the pool is exhausted"
-        raise ProxyPoolError(msg)
+        _record("exhausted", agent_id, None, None, None)
+        msg = (
+            "Every advertised proxy has been used; the pool is exhausted and no "
+            "further rotation is possible"
+        )
+        raise PoolExhaustedError(msg)
     await _apply(session, client, chosen, state)
     state["active_id"] = chosen.proxy_id
     history = state.get("history") or []
@@ -360,7 +440,7 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     """
     session = _session(ctx)
     client = await _caido_client(ctx)
-    payload = await rotate_selection(session, reason, client)
+    payload = await rotate_selection(session, reason, client, _agent_id(ctx))
     _record("rotate", _agent_id(ctx), payload.get("active"), payload.get("exit_ip"), reason)
     return json.dumps(payload, indent=2)
 

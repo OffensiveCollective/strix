@@ -129,14 +129,16 @@ async def apply(
     return {"mode": "caido", "kind": kind, "upstream_id": str(new_id)}
 
 
-async def clear(client: Any, upstream_id: str | None, kind: str | None) -> None:
-    """Remove the pool upstream so Caido stops forwarding through the pool."""
+async def clear(client: Any, upstream_id: str | None, kind: str | None) -> bool:
+    """Remove the pool upstream and report whether Caido confirmed the removal."""
     if not upstream_id:
-        return
+        return True
     mutation = _DELETE.get(kind or "socks")
     if mutation is None:
-        return
+        return False
     try:
         await _execute(client, mutation, {"id": upstream_id})
     except CaidoUpstreamError:
         logger.debug("could not remove the pool upstream from Caido")
+        return False
+    return True
