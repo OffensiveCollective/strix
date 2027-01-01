@@ -34,6 +34,19 @@ class LabAuditJournal:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
             with closing(self._connect()) as connection, connection:
+                connection.execute("BEGIN")
+                connection.execute(
+                    """
+                    CREATE TABLE lab_audit_metadata (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        session_id TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO lab_audit_metadata (singleton, session_id) VALUES (1, ?)",
+                    (self._session_id,),
+                )
                 connection.execute(
                     """
                     CREATE TABLE lab_audit_events (
@@ -52,12 +65,25 @@ class LabAuditJournal:
 
     def _connect(self) -> sqlite3.Connection:
         # Never silently create a replacement database if the original disappears.
-        return sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1.0)
+        connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1.0)
+        try:
+            # Synchronous is connection-local and must be set outside a transaction.
+            connection.execute("PRAGMA synchronous=FULL")
+        except sqlite3.Error:
+            connection.close()
+            raise
+        return connection
 
     def append(self, record: LabAuditRecord) -> None:
         try:
             with closing(self._connect()) as connection, connection:
-                connection.execute("PRAGMA synchronous=FULL")
+                # Bind identity verification and the write to one transaction.
+                connection.execute("BEGIN IMMEDIATE")
+                identity = connection.execute(
+                    "SELECT session_id FROM lab_audit_metadata WHERE singleton = 1"
+                ).fetchone()
+                if identity != (self._session_id,):
+                    raise LabAuditPersistenceError("Local audit journal session mismatch")
                 connection.execute(
                     """
                     INSERT INTO lab_audit_events

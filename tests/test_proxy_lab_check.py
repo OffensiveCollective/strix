@@ -20,7 +20,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from strix.runtime.proxy_lab_check import PROBE_BODY, PROBE_PATH, ProbeResult, check_proxy, main
+from strix.runtime.proxy_lab_check import (
+    PROBE_BODY,
+    PROBE_PATH,
+    ProbeResult,
+    ValidatedProxyCredentials,
+    check_proxy,
+    curl_config,
+    main,
+)
 
 
 if TYPE_CHECKING:
@@ -293,3 +301,20 @@ def test_timeout_is_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(subprocess, "run", expired)
     assert check_proxy("http", 10001, 10002, _USER, _PASSWORD) is ProbeResult.TIMEOUT
+
+
+def test_curl_config_accepts_validated_redacted_credentials() -> None:
+    credentials = ValidatedProxyCredentials.from_raw(_USER, _PASSWORD)
+    assert credentials is not None
+    assert _USER not in repr(credentials)
+    assert _PASSWORD not in repr(credentials)
+    assert _USER not in str(credentials)
+    assert _PASSWORD not in str(credentials)
+    assert curl_config(credentials).startswith(b'proxy-user = "')
+    assert _USER.encode("ascii") in curl_config(credentials)
+
+
+def test_invalid_credentials_cannot_create_validated_pair() -> None:
+    with pytest.raises(ValueError, match="Invalid local laboratory proxy credentials"):
+        ValidatedProxyCredentials("bad:username", _PASSWORD)
+    assert ValidatedProxyCredentials.from_raw(_USER, "") is None
