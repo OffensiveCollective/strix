@@ -1,0 +1,73 @@
+{
+    "bridge":  false,
+    "current":  "socks5://fixture-user-1:fixture-pass-1@192.0.2.1:12001",
+    "exit_ip":  "203.0.113.1",
+    "live":  {
+                 "socks5://fixture-user-1:fixture-pass-1@192.0.2.1:12001":  {
+                                                                                "ip":  "198.51.100.1",
+                                                                                "ms":  10,
+                                                                                "ok":  false,
+                                                                                "web":  false
+                                                                            },
+                 "http://fixture-user-2:fixture-pass-2@192.0.2.2:12002":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          },
+                 "http://fixture-user-3:fixture-pass-3@192.0.2.3:12003":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          },
+                 "http://fixture-user-4:fixture-pass-4@192.0.2.4:12004":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          },
+                 "http://fixture-user-5:fixture-pass-5@192.0.2.5:12005":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          },
+                 "http://fixture-user-6:fixture-pass-6@192.0.2.6:12006":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          },
+                 "http://fixture-user-7:fixture-pass-7@192.0.2.7:12007":  {
+                                                                              "ip":  "198.51.100.1",
+                                                                              "ms":  10,
+                                                                              "ok":  false,
+                                                                              "web":  false
+                                                                          }
+             },
+    "proxies":  [
+                    {
+                        "url":  "socks5://fixture-user-1:fixture-pass-1@192.0.2.1:12001"
+                    },
+                    {
+                        "url":  "http://fixture-user-2:fixture-pass-2@192.0.2.2:12002"
+                    },
+                    {
+                        "url":  "http://fixture-user-3:fixture-pass-3@192.0.2.3:12003"
+                    },
+                    {
+                        "url":  "http://fixture-user-4:fixture-pass-4@192.0.2.4:12004"
+                    },
+                    {
+                        "url":  "http://fixture-user-5:fixture-pass-5@192.0.2.5:12005"
+                    },
+                    {
+                        "url":  "http://fixture-user-6:fixture-pass-6@192.0.2.6:12006"
+                    },
+                    {
+                        "url":  "http://fixture-user-7:fixture-pass-7@192.0.2.7:12007"
+                    }
+                ],
+    "state":  "on"
+}

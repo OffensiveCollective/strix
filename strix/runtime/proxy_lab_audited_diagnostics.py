@@ -12,7 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from strix.runtime.proxy_lab_audit import LabAuditJournal, LabAuditPersistenceError
 from strix.runtime.proxy_lab_check import ProbeResult
@@ -35,6 +35,15 @@ class DiagnosticKind(StrEnum):
 class DiagnosticReport:
     session_id: str
     diagnostic: DiagnosticKind
+    result: ProbeResult
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalUsageReport:
+    """Caller-reported lab event, not independent evidence of network traffic."""
+
+    session_id: str
+    proxy_alias: UUID
     result: ProbeResult
 
 
@@ -100,6 +109,22 @@ class OperatorDiagnosticSession:
                 result,
             )
             return DiagnosticReport(self._session_id, kind, result)
+
+    def record_usage(self, proxy_alias: UUID, result: ProbeResult) -> ExternalUsageReport:
+        """Commit a caller-reported local lab event without performing any I/O except audit.
+
+        The UUID is an opaque synthetic lab alias, not a proxy address or credential.
+        No claim is made that any traffic was routed.
+        """
+        if not isinstance(proxy_alias, UUID) or not isinstance(result, ProbeResult):
+            raise TypeError("Invalid local laboratory usage event")
+        with self._lock:
+            self._append(
+                f"external_use:{proxy_alias.hex}",
+                LabHealth.READY if result is ProbeResult.OK else LabHealth.FAILED,
+                result,
+            )
+            return ExternalUsageReport(self._session_id, proxy_alias, result)
 
     def panel(self, port: int) -> DiagnosticReport:
         """Check only the fixed local status endpoint."""
