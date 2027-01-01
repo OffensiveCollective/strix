@@ -58,6 +58,12 @@ from strix.tools.proxy.tools import (
     view_request,
     view_sitemap_entry,
 )
+from strix.tools.proxy_pool.tool import (
+    proxy_pool_list,
+    proxy_pool_rotate,
+    proxy_pool_status,
+    proxy_pool_use,
+)
 from strix.tools.reporting.tool import (
     create_dependency_report,
     create_vulnerability_report,
@@ -707,6 +713,10 @@ _PROXY_TOOLS: tuple[Tool, ...] = (
     list_sitemap,
     view_sitemap_entry,
     scope_rules,
+    proxy_pool_list,
+    proxy_pool_use,
+    proxy_pool_rotate,
+    proxy_pool_status,
 )
 _BASE_TOOLS: tuple[Tool, ...] = (
     think,
@@ -743,6 +753,10 @@ _BASE_TOOLS: tuple[Tool, ...] = (
     list_sitemap,
     view_sitemap_entry,
     scope_rules,
+    proxy_pool_list,
+    proxy_pool_use,
+    proxy_pool_rotate,
+    proxy_pool_status,
     list_mcps,
     search_mcp_tools,
     get_mcp_tool_schema,
