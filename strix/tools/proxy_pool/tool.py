@@ -79,14 +79,32 @@ async def _panel_url(session: Any) -> str:
 
 async def _fetch(session: Any) -> PanelStatus:
     url = await _panel_url(session)
-    result = await _run(session, "curl", "-sS", "-m", _PANEL_TIMEOUT, url, timeout=20)
+    # The panel is local to this machine: never route it through the sandbox's
+    # HTTP proxy (Caido, then the operator pool), which would mangle or block
+    # the only source of truth for the inventory.
+    result = await _run(
+        session,
+        "curl",
+        "-sS",
+        "--noproxy",
+        "*",
+        "-H",
+        "Accept: application/json",
+        "-m",
+        _PANEL_TIMEOUT,
+        url,
+        timeout=20,
+    )
     if not result.ok():
         msg = "The operator panel did not answer from inside the sandbox"
         raise ProxyPoolError(msg)
     try:
         payload = json.loads(result.stdout.decode("utf-8", "replace"))
     except ValueError as error:
-        msg = "The operator panel answered with invalid JSON"
+        msg = (
+            "The operator panel answered with invalid JSON "
+            f"({len(result.stdout)} bytes); check the tunnel to the panel host"
+        )
         raise ProxyPoolError(msg) from error
     try:
         return parse_status(payload)
@@ -275,6 +293,16 @@ async def rotate_selection(session: Any, reason: str = "blocked") -> dict[str, A
     }
 
 
+async def read_active_proxy(session: Any) -> str | None:
+    """Return the active pool proxy id for this scan, or ``None``."""
+    try:
+        state = await _read_state(session)
+    except ProxyPoolError:
+        return None
+    active = state.get("active_id")
+    return active if isinstance(active, str) and active else None
+
+
 @function_tool
 async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> str:
     """Move to the next live proxy that is not marked burned.
@@ -319,5 +347,6 @@ __all__ = [
     "proxy_pool_rotate",
     "proxy_pool_status",
     "proxy_pool_use",
+    "read_active_proxy",
     "rotate_selection",
 ]

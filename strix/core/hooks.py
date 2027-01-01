@@ -470,6 +470,12 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             signal = self._proxy_watch.observe(text[:200_000])
             if signal is None:
                 return
+            from strix.tools.proxy_pool.tool import read_active_proxy  # noqa: PLC0415
+
+            # Nothing to rotate when the scan never opted into the pool.
+            if await read_active_proxy(session) is None:
+                self._proxy_watch.reset()
+                return
             from strix.tools.proxy_pool.watch import (  # noqa: PLC0415
                 BlockKind,
                 kind_of,
