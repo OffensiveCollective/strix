@@ -110,3 +110,13 @@ async def test_fallback_rejects_a_malformed_upstream() -> None:
     with pytest.raises(ValueError, match="upstream"):
         await start_proxy_fallback(session, port=48080, upstream="x; rm -rf /")  # type: ignore[arg-type]
     assert session.script == ""
+
+
+async def test_malformed_upstream_error_does_not_disclose_credentials() -> None:
+    session = _RecordingSession()
+    upstream = "http://synthetic-user:synthetic-secret@127.0.0.1:3128"
+    with pytest.raises(ValueError) as error:
+        await start_proxy_fallback(session, port=48080, upstream=upstream)  # type: ignore[arg-type]
+    assert "synthetic-secret" not in str(error.value)
+    assert "synthetic-user" not in str(error.value)
+    assert session.script == ""

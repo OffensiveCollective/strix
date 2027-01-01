@@ -160,7 +160,7 @@ async def start_proxy_fallback(
         relay = shlex.quote(f"ncat {host} {upstream_port}")
         proxy = f"set -- ncat -l 127.0.0.1 {port} -k --sh-exec {relay}"
     else:
-        raise ValueError(f"Invalid proxy upstream: {upstream!r}")
+        raise ValueError("Invalid proxy upstream format")
 
     result = await session.exec(
         "bash", "-c", _FALLBACK_SCRIPT.format(port=port, proxy=proxy), timeout=60
