@@ -1,0 +1,28 @@
+---
+title: "Loopback proxy lab check"
+description: "Optional local HTTP and SOCKS5 authentication health check"
+---
+
+The opt-in `strix.runtime.proxy_lab_check` module verifies a single fixed
+proxy against a loopback-only health service. It is intended for isolated
+development laboratories. It does not configure Caido, agent tools, scans,
+browser traffic, external targets, or system proxy settings.
+
+The module requires a local `curl` executable. It reads a username and
+password from the `STRIX_PROXY_LAB_USERNAME` and
+`STRIX_PROXY_LAB_PASSWORD` environment variables. Credentials are sent to
+curl via standard input, not included in its command line or errors.
+
+Both client destinations are hard-coded to `127.0.0.1`. The operator supplies
+one protocol (`http` or `socks5`), its listening port, and the health service
+port. The service must answer the fixed path `/strix-proxy-lab-health` with
+HTTP status 200 and body `strix-proxy-lab-ok\n`.
+
+Run the module's `--help` for the available parameters. A successful check
+returns `ok` and exit code 0; all other outcomes return exit code 1. It
+does not follow redirects, select another proxy, or fall back to a direct
+request.
+
+The test suite uses real loopback TCP connections, locally controlled
+protocol fixtures, and synthetic credentials. These checks do not qualify any
+public proxy service or establish external scan-routing support.
