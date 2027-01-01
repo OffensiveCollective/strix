@@ -44,12 +44,12 @@ _CLIENT_LOCK = asyncio.Lock()
 # The Caido GraphQL transport is not safe for concurrent use: two in-flight
 # requests race and raise "Transport is already connected". Every call on a
 # shared client serializes through this lock, whoever the caller is.
-_CALL_LOCK = asyncio.Lock()
+CALL_LOCK = asyncio.Lock()
 
 
 async def call_serialized[T](client: Any, fn: Callable[[Any], Awaitable[T]]) -> T:
     """Run ``fn`` against a shared Caido client, one call at a time."""
-    async with _CALL_LOCK:
+    async with CALL_LOCK:
         return await fn(client)
 _REQ_FIELD_MAP: dict[SortBy, tuple[str, str]] = {
     "timestamp": ("req", "created_at"),

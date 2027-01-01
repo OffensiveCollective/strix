@@ -82,6 +82,12 @@ async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
     return await caido_api.call_serialized(client, fn)
 
 
+# The transport lock lives in ``caido_api`` so the operator proxy pool and the
+# Caido tools share one lock instead of racing two transports. Kept under this
+# name because the approval tests assert on it.
+_CAIDO_CALL_LOCK = caido_api.CALL_LOCK
+
+
 _REQUEST_EXISTS_QUERY = "query RequestExists($id: ID!) { request(id: $id) { id } }"
 _REQUEST_EXISTS_ATTEMPTS = 2
 
