@@ -1,0 +1,157 @@
+---
+title: "Isolated proxy lab consumer contracts"
+description: "Read-only contracts, reusable test doubles, and caller-reported audit events"
+---
+
+These are explicit, local laboratory APIs. They do not select a proxy,
+change a proxy, route traffic, supply credentials to a consumer, or integrate
+with production agents, subagents, browsers, Caido, or scan tools.
+
+## Public contracts
+
+| Module | Public entry points and types | Results and errors |
+| --- | --- | --- |
+| `proxy_lab_check` | `check_proxy(protocol: str, proxy_port: int, target_port: int, username: str, password: str) -> ProbeResult`; `valid_port(port: int) -> bool`; `valid_credential(value: str) -> bool`; `ValidatedProxyCredentials(username: str, password: str)`, `from_raw(username, password) -> ValidatedProxyCredentials or None`; `curl_config(credentials: ValidatedProxyCredentials) -> bytes`; `result_from_curl(completed) -> ProbeResult` | ProbeResult: ok, invalid_configuration, curl_unavailable, connection_failed, timeout, unexpected_response. Constructing invalid credentials raises ValueError. Curl configuration bytes are secret and must never be logged. |
+| `proxy_lab_tls_check` | `check_tls_proxy(protocol: str, proxy_port: int, target_port: int, username: str, password: str, ca_file: Path) -> ProbeResult` | Same normalized result enum; invalid/unreadable CA is invalid_configuration. Certificate verification is mandatory. |
+| `proxy_lab_panel` | `check_panel(port: int) -> PanelCheckResult` | available, invalid_configuration, unavailable, unexpected_response. Only validates the local status response; never returns its body. |
+| `proxy_lab_session` | `LabProxyConfig(protocol, proxy_port, health_port, max_age_seconds=30)`; `LabProxySession(config, username, password, *, audit_directory=None)`; `snapshot(role) -> LabProxyView`; `require_ready(role) -> LabProxyView`; `refresh() -> LabProxyView`; `audit() -> LabAuditSnapshot`; `close() -> None` | Invalid configuration raises ValueError; invalid role raises TypeError; require_ready raises LabProxyNotReadyError when not ready; writes may raise LabAuditPersistenceError. |
+| `proxy_lab_audit` | `LabAuditJournal(directory: Path, session_id: str)`; `append(record: LabAuditRecord) -> None`; `path: Path` | LabAuditPersistenceError on initialization, identity mismatch, or failed commit. |
+| `proxy_lab_audited_diagnostics` | `OperatorDiagnosticSession(directory: Path)`; `session_id: str`; `panel(port) -> DiagnosticReport`; `tls(protocol, proxy_port, target_port, username, password, ca_file) -> DiagnosticReport`; `record_usage(proxy_alias: UUID, result: ProbeResult) -> ExternalUsageReport`; `audited_panel(directory, port)`; `audited_tls(directory, protocol, proxy_port, target_port, username, password, ca_file)` | Normalized ProbeResult in reports; ValueError for unsupported protocol, TypeError for invalid usage field types; LabAuditPersistenceError when the journal fails. |
+| `proxy_lab_config` | `LabConsumerConfig(enabled=False, panel_host="127.0.0.1", panel_port=None, bridge_port=None, audit_directory=None)`; `from_environment(environment=None) -> LabConsumerConfig` | ValueError for invalid settings. Parsing never binds, connects, or creates files. |
+| `proxy_lab_bridge` | `create_status_server(config: LabConsumerConfig) -> HTTPServer` | ValueError when disabled/incomplete, OSError on bind failure. Caller owns the server lifecycle. |
+
+The five CLI diagnostic modules retain their documented entry points
+`main(argv: Sequence[str] or None = None) -> int` (check, TLS check, panel,
+session, audited diagnostics); see their help for required arguments.
+Config, audit, and bridge are library APIs only.
+
+## Consumer invariants and boundaries
+
+- The HTTP and SOCKS5 checks use IPv4 loopback, one fixed health path, a bounded
+  request, no fallback/direct retry, and credentials on curl stdin only.
+  The TLS checks use a fixed localhost target; SOCKS5h resolves localhost on
+  the proxy, so the proxy and test target must share the lab network namespace.
+- The panel check returns only a normalized availability result. It checks
+  Content-Length when present; a syntactically valid close-delimited prefix
+  without a declared length cannot be detected as truncated. Extra bytes
+  beyond a shorter declared length are not part of the parsed response.
+- LabProxyView and LabAuditSnapshot are immutable point-in-time observations.
+  LabRole labels observations; it is **not authentication or authorization**.
+  Only explicit operator transitions write the journal. Snapshot reads perform
+  no network or disk I/O. A missing journal is discovered on the next write.
+- OperatorDiagnosticSession correlates diagnostics and explicitly reported lab
+  usage events within itself; it does not unify other sessions, the independent
+  LabProxySession, or CLI invocations.
+- A configured journal is private to the operator. Every append checks its
+  original session identity within the write transaction, commits individually
+  with synchronous FULL, and fails closed on a known persistence error.
+  Do not alter session IDs, sequences, database schema, private locks, raw
+  records, private credentials, or module-level state. The journal is not a
+  security boundary, authentication mechanism, or tamper-proof proof of access.
+- Consumers may inspect public results and use reusable test doubles only.
+  Do not infer egress IP, production proxy availability, authorizations,
+  proxy choice, or routing behavior from an available laboratory status.
+  Nothing in this layer selects a proxy or routes traffic.
+
+## Captured panel fixture and reusable doubles
+
+`tests/fixtures/proxy_panel_status.json` is a shape-preserving, fully
+synthetic-value transformation of the actual local panel GET /api/status
+captured for this delivery. No raw response was stored. URL fields and dynamic
+URL keys are consistently replaced with documentation-range IPs, synthetic
+usernames/passwords, and lab ports; the remaining scalar values, including
+health and state, are synthetic. It is an observed schema sample, not the
+provider's formal schema, and not a snapshot of live availability.
+No actual credentials, addresses, or health measurements are included.
+
+### Observed GET /api/status schema
+
+Required means present in the captured document and required by this fixture
+contract; it is not a guarantee of upstream behavior in every state or version.
+All names and types below come from the sanitized captured shape. A URL may
+contain authentication material; never log URL values or dynamic URL keys.
+Field meanings describe panel-reported observations, not verified permissions
+or network behavior.
+
+| Field | JSON type | Required | Meaning |
+| --- | --- | --- | --- |
+| `bridge` | boolean | yes | Panel-reported bridge flag; does not establish that a sandbox can reach the host or that any traffic was routed. |
+| `current` | string | yes | Panel-reported current proxy URL; the fixture refers to one inventory entry. Empty or stale values are not ruled out by the sample. |
+| `exit_ip` | string | yes | Panel-reported exit IP; not independently verified. |
+| `live` | object | yes | Map of panel-reported health observations indexed by proxy URL; keys may contain secrets. |
+| `live[URL]` | object | yes, per present key | Health observation for that URL. |
+| `live[URL].ip` | string | yes, per observation | IP reported by the panel for that observation. |
+| `live[URL].ms` | integer | yes, per observation | Reported latency in milliseconds; the fixture does not establish bounds or missing-value behavior. |
+| `live[URL].ok` | boolean | yes, per observation | Panel-reported health result. |
+| `live[URL].web` | boolean | yes, per observation | Panel-reported web-check result; not evidence of access to a particular target. |
+| `proxies` | array of objects | yes | Panel-reported inventory. |
+| `proxies[].url` | string | yes, per entry | Proxy URL; may include authentication material. |
+| `state` | string | yes | Panel-reported on/off state (`on` or `off`); not a guarantee of availability or routing. |
+
+The fixture defaults to `on`. The loader provides an `off` variant with
+the identical remaining fields and types. Neither variant asserts real
+availability or an actual combination of live measurements.
+
+`tests.support.proxy_lab.load_panel_fixture(*, state="on")` returns a fresh
+fixture object; use `state="off"` for the alternative variant. `fake_panel(case: PanelCase, *, body: bytes or None = None)` is a
+context manager returning a loopback port and recorded request pairs.
+Cases: OK, TRUNCATED, EMPTY, HTTP_500, INVALID_JSON, DOWN. The fake server
+does not forward anything; custom bodies are test data only.
+
+For another test module:
+
+```python
+from tests.support.proxy_lab import PanelCase, RecordingShell, ShellResult, fake_panel
+
+with fake_panel(PanelCase.HTTP_500) as panel:
+    # Pass panel.port to the unit under test.
+    pass
+
+shell = RecordingShell(ShellResult(exit_code=0, stdout="fixture"))
+assert shell.run(["fixture-command"]).exit_code == 0
+assert shell.calls == [("fixture-command",)]
+```
+
+RecordingShell accepts a string or a sequence of strings, copies argv to a
+tuple, records in memory, and returns a configured ShellResult. It does not
+execute or interpret any commands. Use synthetic values in test commands;
+it deliberately records the input.
+
+## Disabled configuration and read-only status endpoint
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| STRIX_PROXY_LAB_PANEL_ENABLED | 0 | Only exact 1 opts in; other values are rejected. |
+| STRIX_PROXY_LAB_PANEL_HOST | 127.0.0.1 | Only IPv4 loopback is accepted. |
+| STRIX_PROXY_LAB_PANEL_PORT | unset | Explicit unprivileged port, 1024–65535. |
+| STRIX_PROXY_LAB_BRIDGE_PORT | unset | Explicit distinct unprivileged loopback listening port. |
+| STRIX_PROXY_LAB_AUDIT_DIR | unset | Optional existing private journal directory, used only if explicitly supplied to a session. |
+
+Setting ports, host or audit directory alone enables nothing. Even an enabled
+configuration does not become active until the caller explicitly constructs
+and serves the server. No import starts a service. It is intentionally limited
+to a shared isolated laboratory network namespace: no host-to-container
+network bridge, published port, host tunnel or remote endpoint is configured.
+
+The bridge accepts only exact GET /api/status and returns
+`{"status":"available"}` with HTTP 200 on success or a normalized failure
+with HTTP 503. It rejects mutation methods and other paths without contacting
+the panel. No inventory, raw JSON, credentials, proxy addresses or upstream
+request details are returned or logged. Tests use the fake panel inside Docker
+with no external networking. There is deliberately no authentication on this
+loopback test server: exposing a real panel or this status service on a shared
+or public network would disclose information to other users. Do not publish
+ports, expose the operational panel, or treat the endpoint as an access-control
+boundary.
+
+## External lab audit events
+
+Use `OperatorDiagnosticSession.record_usage(proxy_alias: UUID, result: ProbeResult)`
+only for a caller-reported test event. The UUID is a synthetic opaque lab alias
+generated for the test, not an address or credential; no raw URL, commands,
+agent identifier, arbitrary string or secret is accepted. The method inserts an
+`external_use:<uuid-hex>` event into the existing schema, using the session's
+sequence, operator label, and normalized result. It cannot run commands or
+perform network I/O. Failed writes latch the existing fail-closed state and
+prevent later events or checks. The report is self-reported, not proof of
+network usage. No production consumer is wired to it.

@@ -1,0 +1,56 @@
+---
+title: "Proxy lab delivery and review order"
+description: "Consolidated review checklist for the independent defensive and laboratory PRs"
+---
+
+This is a proposed review order only. All four PRs remain independent of main;
+none is merged or marked ready by this document.
+
+| PR | Contents | Base / dependency |
+| --- | --- | --- |
+| [#1](https://github.com/OffensiveCollective/strix/pull/1) | Defensive redaction of malformed proxy configuration in Caido bootstrap validation errors; regression tests. | main; independent of the lab stack. |
+| [#2](https://github.com/OffensiveCollective/strix/pull/2) | Fixed loopback HTTP/SOCKS5 health check, synthetic fixtures, operator docs. | main; prerequisite of #3. |
+| [#3](https://github.com/OffensiveCollective/strix/pull/3) | Local proxy health session, immutable views, optional SQLite audit, persistence and failure tests. | feature/proxy-lab-fixed-check (#2); prerequisite of #4. |
+| [#4](https://github.com/OffensiveCollective/strix/pull/4) | Panel availability and HTTPS CONNECT/SOCKS5h diagnostics; normalized audit; explicit SQLite FULL sync, pure snapshots, shared operator diagnostic session, journal identity, CA classification, validated credentials. | feature/proxy-lab-session (#3); prerequisite of the consumer-contract branch. |
+
+Suggested order: review #1 independently, then #2, #3, and #4 in that order.
+The stacked PR bases are intentional. Before any future merge, verify the
+current heads, target bases and diff of each PR after upstream changes; if a
+base needs retargeting or reconciliation, obtain the owner's approval separately.
+Do not merge or alter PR state as part of this delivery.
+
+## Review checklist
+
+### PR #1: error redaction
+- Confirm malformed proxy validation errors no longer include secrets.
+- Confirm valid existing configuration and Caido bootstrap behavior remain unchanged.
+- Verify regression tests and review the exact two-file diff.
+
+### PR #2: fixed health check
+- Verify fixed loopback HTTP/SOCKS5 fixtures, credentials on stdin only,
+  protocol/port validation, bounds, no fallback, and redacted results.
+- Confirm no production routing integration or dependency change.
+- Review test cases and documentation.
+
+### PR #3: session and journal
+- Verify immutable snapshots, operator-owned explicit refresh, TTL, and closed state.
+- Confirm persistence and permissions, individual commits, retention and
+  redacted failure behavior. Review #4's corrective changes before approval of
+  the complete stack.
+- Confirm no participant is given transport or authorization.
+
+### PR #4: diagnostic and audit corrections
+- Verify FULL synchronous mode on a fresh connection, session identity per
+  transaction, no disk access from snapshot, and lock isolation.
+- Verify reusable diagnostic-session correlation and explicit independent
+  sessions; invalid protocol creates no journal.
+- Verify truncated responses and documented no-length limit, TLS trust and CA
+  error classification, validated credentials and bounded subprocess time.
+- Compare complete regression results in Python 3.12 and 3.14; check Ruff,
+  format, MyPy, Bandit and offline dependency lock.
+
+### Consumer-contract branch
+- Check fixture provenance and synthetic values, test-only doubles, explicit
+  disabled configuration, normalized loopback status, and caller-reported audit API.
+- Verify no operational panel exposure or integration with an agent/tool/route.
+- Review as a separate layer on #4. No PR is merged by this delivery.
