@@ -12,6 +12,7 @@ here rotates, retries, or substitutes a proxy on its own.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -32,6 +33,7 @@ MAX_BODY_BYTES = 2_000_000
 STATUS_PATH = "/api/status"
 
 _CREDENTIALS = re.compile(r"//[^/@]*@")
+_STATE_TOKEN = re.compile(r"^[a-z][a-z_]{0,31}$")
 
 
 class PanelError(RuntimeError):
@@ -49,6 +51,28 @@ class PanelResponseError(PanelError):
 def mask_proxy_url(url: str) -> str:
     """Return ``url`` without its credentials."""
     return _CREDENTIALS.sub("//", url)
+
+
+def safe_state(value: object) -> str:
+    """Return a short lowercase panel state, or ``unknown``.
+
+    The panel document is external input. Anything that is not a plain status
+    token is discarded rather than copied into a report or a tool result, where
+    an unexpected string could carry more than it should.
+    """
+    if isinstance(value, str) and _STATE_TOKEN.match(value):
+        return value
+    return "unknown"
+
+
+def safe_ip(value: object) -> str | None:
+    """Return ``value`` only when it parses as an IP address."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +133,7 @@ def _coerce_ms(value: object) -> int | None:
 
 
 def _coerce_ip(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
+    return safe_ip(value)
 
 
 def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> PanelStatus:
@@ -143,10 +167,13 @@ def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> Pa
         )
 
     current = payload.get("current")
-    state = payload.get("state")
+    masked_current = mask_proxy_url(current) if isinstance(current, str) and current else None
     return PanelStatus(
-        state=state if isinstance(state, str) else "unknown",
-        current_masked=mask_proxy_url(current) if isinstance(current, str) and current else None,
+        state=safe_state(payload.get("state")),
+        # Masking is not enough on its own: drop anything still credential-shaped.
+        current_masked=(
+            masked_current if masked_current and not _CREDENTIALS.search(masked_current) else None
+        ),
         exit_ip=_coerce_ip(payload.get("exit_ip")),
         proxies=tuple(proxies),
         fetched_at_unix=time.time() if fetched_at_unix is None else fetched_at_unix,

@@ -51,7 +51,6 @@ ScopeAction = Literal["get", "list", "create", "update", "delete"]
 # All agents in a scan share one host-side Caido client whose GraphQL transport
 # is not concurrency-safe (parallel calls raise "Transport is already
 # connected"). Serialize every host-side proxy call through this lock.
-_CAIDO_CALL_LOCK = asyncio.Lock()
 
 
 def _secrets(value: str) -> set[str]:
@@ -79,9 +78,8 @@ async def _ctx_client(ctx: RunContextWrapper) -> Client | None:
 
 
 async def _call[T](client: Client, fn: Callable[[Client], Awaitable[T]]) -> T:
-    """Run ``fn`` against the shared client, serialized under ``_CAIDO_CALL_LOCK``."""
-    async with _CAIDO_CALL_LOCK:
-        return await fn(client)
+    """Run ``fn`` against the shared client, serialized with every other call."""
+    return await caido_api.call_serialized(client, fn)
 
 
 _REQUEST_EXISTS_QUERY = "query RequestExists($id: ID!) { request(id: $id) { id } }"

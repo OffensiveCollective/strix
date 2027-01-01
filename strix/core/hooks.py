@@ -24,6 +24,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _proxy_pool_enabled() -> bool:
+    """Whether the operator proxy pool is switched on for this installation."""
+    try:
+        from strix.config import load_settings  # noqa: PLC0415
+
+        return bool(load_settings().runtime.proxy_pool)
+    except Exception:  # noqa: BLE001 - a settings problem must not break the scan
+        logger.debug("could not read the proxy pool setting", exc_info=True)
+        return False
+
+
 LLM_TURN_KEY = "llm_turn"
 # Set by the block watcher when the pool rotated; read by the next LLM start.
 PROXY_POOL_NOTICE_KEY = "proxy_pool_notice"
@@ -208,7 +219,10 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         self._budget_policy: BudgetPolicy = budget_policy
         self._record_tool_timings = record_tool_timings
         self._tool_starts: dict[str, tuple[datetime, float]] = {}
-        self._auto_rotate_on_block = auto_rotate_on_block
+        # The operator proxy pool is opt-in: without the setting the watcher
+        # never runs, so a scan that does not use the pool behaves exactly as
+        # before.
+        self._auto_rotate_on_block = auto_rotate_on_block and _proxy_pool_enabled()
         self._proxy_watch: Any = None
 
     @property
@@ -431,21 +445,22 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         tool: Tool,
         result: object,
     ) -> None:
-        if self._auto_rotate_on_block:
-            await self._maybe_rotate_on_block(context, result)
         call_id = getattr(context, "tool_call_id", None)
         start = self._tool_starts.pop(call_id, None) if isinstance(call_id, str) else None
-        if start is None:
-            return
-        started_at, started = start
-        ctx = context.context if isinstance(context.context, dict) else {}
-        agent_id = ctx.get("agent_id")
-        record_tool_call(
-            started_at=started_at,
-            agent_id=agent_id if isinstance(agent_id, str) else None,
-            tool=tool.name,
-            duration_ms=round((time.monotonic() - started) * 1000),
-        )
+        if start is not None:
+            started_at, started = start
+            ctx = context.context if isinstance(context.context, dict) else {}
+            agent_id = ctx.get("agent_id")
+            record_tool_call(
+                started_at=started_at,
+                agent_id=agent_id if isinstance(agent_id, str) else None,
+                tool=tool.name,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+        # The watcher runs after the timing is recorded so it cannot skew the
+        # metrics, and only when this scan actually opted into the pool.
+        if self._auto_rotate_on_block:
+            await self._maybe_rotate_on_block(context, result)
 
     async def _maybe_rotate_on_block(
         self, context: RunContextWrapper[dict[str, Any]], result: object
@@ -470,10 +485,11 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             signal = self._proxy_watch.observe(text[:200_000])
             if signal is None:
                 return
-            from strix.tools.proxy_pool.tool import read_active_proxy  # noqa: PLC0415
+            from strix.tools.proxy_pool.tool import pool_is_active  # noqa: PLC0415
 
-            # Nothing to rotate when the scan never opted into the pool.
-            if await read_active_proxy(session) is None:
+            # Nothing to rotate when the scan never opted into the pool. This is
+            # an in-process check: no sandbox call on every tool result.
+            if not pool_is_active(session):
                 self._proxy_watch.reset()
                 return
             from strix.tools.proxy_pool.watch import (  # noqa: PLC0415
@@ -491,16 +507,38 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
                 return
             from strix.tools.proxy_pool.tool import (  # noqa: PLC0415
                 ProxyPoolError,
+                resolve_caido_client,
                 rotate_selection,
             )
 
             try:
-                payload = await rotate_selection(session, f"block:{signal.value}")
+                client = await resolve_caido_client(ctx)
+            except ProxyPoolError:
+                self._proxy_watch.reset()
+                return
+            try:
+                payload = await rotate_selection(session, f"block:{signal.value}", client)
             except ProxyPoolError:
                 ctx[PROXY_POOL_NOTICE_KEY] = {
                     "exhausted": True,
                     "signal": signal.value,
                 }
+                try:
+                    from strix.report.state import record_proxy_event  # noqa: PLC0415
+
+                    record_proxy_event(
+                        event="exhausted",
+                        agent_id=(
+                            ctx.get("agent_id")
+                            if isinstance(ctx.get("agent_id"), str)
+                            else None
+                        ),
+                        proxy_id=None,
+                        exit_ip=None,
+                        reason=signal.value,
+                    )
+                except Exception:
+                    logger.debug("could not record the pool exhaustion", exc_info=True)
                 self._proxy_watch.reset()
                 return
             self._proxy_watch.reset()

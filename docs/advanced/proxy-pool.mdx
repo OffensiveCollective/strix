@@ -12,6 +12,9 @@ credentials never appear in a tool result, a log line, or the run report.
 
 ## Requirements
 
+- **Opt in first.** The tools are only registered when `STRIX_PROXY_POOL=1`.
+  Without it a scan keeps exactly the tool set it had before, with no extra
+  prompt cost.
 - A panel reachable from inside the sandbox. The default endpoint is
   `http://host.docker.internal:8099/api/status`, which Docker Desktop forwards to
   the host's loopback. Override it with `STRIX_PROXY_POOL_PANEL_URL`.
@@ -33,15 +36,20 @@ its own; the change applies to the whole scan.
 
 ## Routing modes
 
-`proxy_pool_use` reports which mode it achieved:
+Caido takes the pool proxy as its **upstream proxy**. Shell traffic still enters
+Caido first, so every request stays in the sitemap and can be replayed with
+`repeat_request`. `proxy_pool_use` reports `routing: "caido"` when the upstream
+is in place.
 
-- **`caido`** — Caido takes the pool proxy as its **upstream proxy**. Shell
-  traffic still enters Caido first, so every request stays in the sitemap and
-  can be replayed with `repeat_request`. This is the preferred mode.
-- **`profile`** — Caido refused the upstream, so a profile script under
-  `/etc/profile.d` points the shell straight at the proxy. Egress works, but
-  the traffic bypasses Caido and is **not captured**. The tool result includes
-  `caido_error` explaining why.
+If Caido refuses the upstream, the tool **fails closed**: it raises a clear
+error and the scan is not moved to any egress the operator did not choose. There
+is no shell-profile fallback, because a profile would put the proxy credentials
+in a file the agent can read and would bypass the capture.
+
+The call is made from the host process through the Caido client Strix already
+holds, so no credential, token or request body ever reaches the sandbox. Errors
+are reported as a local classification; Caido's own message is not forwarded,
+because it can echo the request input.
 
 Caido exposes its upstream through GraphQL (`createUpstreamProxySocks`,
 `createUpstreamProxyHttp` and their update/toggle/delete counterparts). The pool
@@ -100,6 +108,7 @@ Entries never contain a proxy URL, so a shared report does not leak credentials.
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `STRIX_PROXY_POOL` | `0` | Registers the four pool tools. Off by default. |
 | `STRIX_PROXY_POOL_PANEL_URL` | `http://host.docker.internal:8099/api/status` | Panel status endpoint, read from inside the sandbox. |
 
 The panel request is sent with `--noproxy *`: the sandbox sets `http_proxy` to
@@ -121,7 +130,7 @@ The selection lives in `/workspace/.strix-proxy-pool/state.json`:
 ```
 
 It holds identifiers only. The proxy credentials live in the Caido upstream
-configuration and, in fallback mode, in the root-owned profile script.
+configuration, on the host, and are never written inside the sandbox.
 
 ## Limits
 
@@ -130,6 +139,8 @@ configuration and, in fallback mode, in the root-owned profile script.
   Caido instance, whose upstream is instance-scoped rather than per client.
 - **No automatic failover between pool and Caido.** If the panel is unreachable
   the tools fail with a clear error; they never invent a proxy.
+- **No direct-egress fallback.** If Caido cannot take the upstream the tools
+  refuse to apply the proxy rather than silently leaving from another address.
 - **Prompt caching and session state.** Rotating changes the source IP, so the
   target may invalidate a session. Re-authenticate after a rotation if the
   engagement depends on it.

@@ -16,22 +16,22 @@ from strix.tools.proxy_pool.panel_client import (
 
 RAW_STATUS = {
     "state": "on",
-    "current": "socks5://operator:hunter2@107.151.249.8:1338",
-    "exit_ip": "92.189.179.105",
+    "current": "socks5://operator:hunter2@192.0.2.10:1338",
+    "exit_ip": "198.51.100.10",
     "proxies": [
-        {"url": "socks5://operator:hunter2@107.151.249.8:1338"},
-        {"url": "socks5://operator:hunter2@107.151.249.8:2938"},
+        {"url": "socks5://operator:hunter2@192.0.2.10:1338"},
+        {"url": "socks5://operator:hunter2@192.0.2.10:2938"},
     ],
     "live": {
-        "socks5://operator:hunter2@107.151.249.8:1338": {
+        "socks5://operator:hunter2@192.0.2.10:1338": {
             "ok": True,
             "ms": 1266,
-            "ip": "92.189.179.105",
+            "ip": "198.51.100.10",
         },
-        "socks5://operator:hunter2@107.151.249.8:2938": {
+        "socks5://operator:hunter2@192.0.2.10:2938": {
             "ok": False,
             "ms": 3429,
-            "ip": "90.167.99.95",
+            "ip": "198.51.100.11",
         },
     },
 }
@@ -42,14 +42,14 @@ def test_parse_reads_live_state_and_inventory() -> None:
 
     assert status.state == "on"
     assert status.egress_enabled is True
-    assert status.exit_ip == "92.189.179.105"
+    assert status.exit_ip == "198.51.100.10"
     assert [proxy.alive for proxy in status.proxies] == [True, False]
     assert [proxy.proxy_id for proxy in status.proxies] == [
-        "107.151.249.8:1338",
-        "107.151.249.8:2938",
+        "192.0.2.10:1338",
+        "192.0.2.10:2938",
     ]
     assert status.proxies[0].latency_ms == 1266
-    assert status.proxies[0].exit_ip == "92.189.179.105"
+    assert status.proxies[0].exit_ip == "198.51.100.10"
     assert status.fetched_at_unix == 1.0
 
 
@@ -69,13 +69,13 @@ def test_credentials_never_appear_in_masked_forms_or_repr() -> None:
 
 def test_mask_keeps_scheme_host_and_port() -> None:
     assert (
-        mask_proxy_url("socks5://operator:hunter2@107.151.249.8:1338")
-        == "socks5://107.151.249.8:1338"
+        mask_proxy_url("socks5://operator:hunter2@192.0.2.10:1338")
+        == "socks5://192.0.2.10:1338"
     )
 
 
 def test_socks5_promotes_to_socks5h_for_remote_dns() -> None:
-    proxy = ProxyEndpoint(url="socks5://u:p@107.151.249.8:1338", alive=True)
+    proxy = ProxyEndpoint(url="socks5://u:p@192.0.2.10:1338", alive=True)
 
     assert proxy.connect_url().startswith("socks5h://")
     assert proxy.connect_url(dns_remote=False).startswith("socks5://")
@@ -84,7 +84,7 @@ def test_socks5_promotes_to_socks5h_for_remote_dns() -> None:
 def test_alive_filters_dead_proxies() -> None:
     status = parse_status(RAW_STATUS)
 
-    assert [proxy.proxy_id for proxy in status.alive] == ["107.151.249.8:1338"]
+    assert [proxy.proxy_id for proxy in status.alive] == ["192.0.2.10:1338"]
 
 
 def test_missing_live_section_marks_everything_dead() -> None:
@@ -113,3 +113,25 @@ def test_unreachable_panel_raises_unavailable() -> None:
 
     with pytest.raises(PanelUnavailableError):
         client.fetch()
+
+
+def test_unexpected_state_and_ip_values_are_dropped() -> None:
+    status = parse_status(
+        {
+            "state": "socks5://operator:hunter2@192.0.2.10:1080",
+            "exit_ip": "operator:hunter2@192.0.2.10",
+            "current": "socks5://operator:hunter2@192.0.2.10:1080",
+            "proxies": [],
+            "live": {},
+        }
+    )
+
+    assert status.state == "unknown"
+    assert status.exit_ip is None
+    assert status.current_masked == "socks5://192.0.2.10:1080"
+    assert "hunter2" not in repr(status)
+
+
+def test_load_bearing_tokens_survive() -> None:
+    assert parse_status({"proxies": [], "live": {}, "state": "on"}).state == "on"
+    assert parse_status({"proxies": [], "live": {}, "state": "off"}).state == "off"

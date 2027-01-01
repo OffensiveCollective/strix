@@ -1,0 +1,69 @@
+"""Tests for the run-report side of the proxy pool."""
+
+from __future__ import annotations
+
+import pytest
+
+from strix.report import state as report_state
+
+
+class _FakeReport:
+    def __init__(self) -> None:
+        self.run_record: dict[str, object] = {}
+
+
+@pytest.fixture
+def report(monkeypatch: pytest.MonkeyPatch) -> _FakeReport:
+    fake = _FakeReport()
+    monkeypatch.setattr(report_state, "get_global_report_state", lambda: fake)
+    return fake
+
+
+def test_proxy_event_is_recorded(report: _FakeReport) -> None:
+    report_state.record_proxy_event(
+        event="rotate",
+        agent_id="9f02562d",
+        proxy_id="192.0.2.10:1080",
+        exit_ip="198.51.100.10",
+        reason="blocked",
+    )
+
+    entries = report.run_record["proxy_pool"]
+    assert isinstance(entries, list) and len(entries) == 1
+    entry = entries[0]
+    assert entry["event"] == "rotate"
+    assert entry["proxy_id"] == "192.0.2.10:1080"
+    assert entry["exit_ip"] == "198.51.100.10"
+
+
+def test_unvalidated_fields_are_dropped(report: _FakeReport) -> None:
+    report_state.record_proxy_event(
+        event="select",
+        agent_id="agent with spaces",
+        proxy_id="socks5://user:hunter2@192.0.2.10:1080",
+        exit_ip="not-an-ip",
+        reason="<script>",
+    )
+
+    entry = report.run_record["proxy_pool"][0]  # type: ignore[index]
+    assert entry["agent_id"] is None
+    assert entry["proxy_id"] is None, "a proxy URL must never reach the report"
+    assert entry["exit_ip"] is None
+    assert entry["reason"] is None
+    assert "hunter2" not in str(entry)
+
+
+def test_unknown_event_is_ignored(report: _FakeReport) -> None:
+    report_state.record_proxy_event(
+        event="something-else", agent_id="a", proxy_id="192.0.2.10:1080", exit_ip=None, reason=None
+    )
+
+    assert "proxy_pool" not in report.run_record
+
+
+def test_no_report_state_is_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(report_state, "get_global_report_state", lambda: None)
+
+    report_state.record_proxy_event(
+        event="select", agent_id="a", proxy_id="192.0.2.10:1080", exit_ip=None, reason=None
+    )

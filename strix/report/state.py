@@ -1124,6 +1124,11 @@ def record_tool_call(
     )
 
 
+_PROXY_EVENTS = frozenset({"select", "rotate", "exhausted"})
+_PROXY_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_PROXY_ID = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
+
+
 def record_proxy_event(
     *,
     event: str,
@@ -1134,8 +1139,25 @@ def record_proxy_event(
 ) -> None:
     """One egress-proxy change, kept in run.json's ``proxy_pool``.
 
-    Never takes a proxy URL: the report must not carry credentials.
+    Every field is validated before it is stored. The report is shared, so a
+    field that arrives unvalidated could carry a credential or arbitrary text
+    from the environment; none of these fields is ever a proxy URL.
     """
+    import ipaddress
+
+    if event not in _PROXY_EVENTS:
+        return
+    safe_agent = agent_id if isinstance(agent_id, str) and _PROXY_TOKEN.match(agent_id) else None
+    safe_proxy = (
+        proxy_id if isinstance(proxy_id, str) and _PROXY_ID.match(proxy_id) else None
+    )
+    safe_reason = reason if isinstance(reason, str) and _PROXY_TOKEN.match(reason) else None
+    safe_exit: str | None = None
+    if isinstance(exit_ip, str):
+        try:
+            safe_exit = str(ipaddress.ip_address(exit_ip.strip()))
+        except ValueError:
+            safe_exit = None
     report_state = get_global_report_state()
     if report_state is None:
         return
@@ -1143,10 +1165,10 @@ def record_proxy_event(
         {
             "at": datetime.now(UTC).isoformat(),
             "event": event,
-            "agent_id": agent_id,
-            "proxy_id": proxy_id,
-            "exit_ip": exit_ip,
-            "reason": reason,
+            "agent_id": safe_agent,
+            "proxy_id": safe_proxy,
+            "exit_ip": safe_exit,
+            "reason": safe_reason,
         }
     )
 
