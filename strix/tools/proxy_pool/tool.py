@@ -237,14 +237,12 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
     )
 
 
-@function_tool
-async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> str:
-    """Move to the next live proxy that is not marked burned.
+async def rotate_selection(session: Any, reason: str = "blocked") -> dict[str, Any]:
+    """Burn the active proxy and apply the next live one.
 
-    Marks the current proxy burned when ``reason`` is ``blocked`` or ``dead``.
-    Fails closed once every advertised proxy has been burned.
+    Shared by the ``proxy_pool_rotate`` tool and the automatic block watcher.
+    Raises :class:`ProxyPoolError` once every advertised proxy is burned.
     """
-    session = _session(ctx)
     status = await _fetch(session)
     state = await _read_state(session)
     active = state.get("active_id")
@@ -265,15 +263,29 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     history.append({"id": chosen.proxy_id, "event": f"rotated:{reason}", "from": active})
     state["history"] = history[-100:]
     await _write_state(session, state)
+    return {
+        "previous": active,
+        "active": chosen.proxy_id,
+        "url": chosen.masked_url,
+        "exit_ip": chosen.exit_ip,
+        "burned": burned,
+        "remaining": [
+            proxy.proxy_id for proxy in status.alive if proxy.proxy_id not in burned
+        ],
+    }
+
+
+@function_tool
+async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> str:
+    """Move to the next live proxy that is not marked burned.
+
+    Marks the current proxy burned when ``reason`` is ``blocked`` or ``dead``.
+    Fails closed once every advertised proxy has been burned.
+    """
+    session = _session(ctx)
+    payload = await rotate_selection(session, reason)
     return json.dumps(
-        {
-            "previous": active,
-            "active": chosen.proxy_id,
-            "url": chosen.masked_url,
-            "exit_ip": chosen.exit_ip,
-            "burned": burned,
-            "remaining": [proxy.proxy_id for proxy in status.alive if proxy.proxy_id not in burned],
-        },
+        payload,
         indent=2,
     )
 
@@ -307,4 +319,5 @@ __all__ = [
     "proxy_pool_rotate",
     "proxy_pool_status",
     "proxy_pool_use",
+    "rotate_selection",
 ]

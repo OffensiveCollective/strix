@@ -25,9 +25,13 @@ logger = logging.getLogger(__name__)
 
 
 LLM_TURN_KEY = "llm_turn"
+# Set by the block watcher when the pool rotated; read by the next LLM start.
+PROXY_POOL_NOTICE_KEY = "proxy_pool_notice"
 # ``run_strix_scan(subagent_turn_limits=...)``, and the limit it gives one sub-agent.
 SUBAGENT_TURN_LIMITS_KEY = "subagent_turn_limits"
 TURN_LIMIT_KEY = "turn_limit"
+# Neutral endpoint used to tell a burned egress from a target answering an error.
+_EGRESS_PROBE_URL = "https://api.ipify.org"
 # The effort model a sub-agent runs on.
 LLM_MODEL_KEY = "llm_model"
 # A sub-agent's finish tool when it is not agent_finish, set on the context it is spawned with.
@@ -189,6 +193,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         interactive: bool = False,
         budget_policy: BudgetPolicy = "stop",
         record_tool_timings: bool = False,
+        auto_rotate_on_block: bool = True,
     ) -> None:
         _validate_budget(max_budget_usd)
         if max_turns is not None and max_turns <= 0:
@@ -203,6 +208,8 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         self._budget_policy: BudgetPolicy = budget_policy
         self._record_tool_timings = record_tool_timings
         self._tool_starts: dict[str, tuple[datetime, float]] = {}
+        self._auto_rotate_on_block = auto_rotate_on_block
+        self._proxy_watch: Any = None
 
     @property
     def max_budget_usd(self) -> float | None:
@@ -237,8 +244,36 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             self._maybe_warn_turns(context, input_items)
             self._maybe_warn_soft_turn_limit(context, input_items)
             self._maybe_warn_budget(context, input_items)
+            self._maybe_notify_proxy_rotation(context, input_items)
         except Exception:
             logger.exception("budget/turn warning injection failed")
+
+    def _maybe_notify_proxy_rotation(
+        self,
+        context: RunContextWrapper[dict[str, Any]],
+        input_items: list[TResponseInputItem],
+    ) -> None:
+        """Tell the agent that the egress proxy changed underneath it."""
+        notice = context.context.pop(PROXY_POOL_NOTICE_KEY, None)
+        if not isinstance(notice, dict):
+            return
+        signal = notice.get("signal", "blocked")
+        if notice.get("exhausted"):
+            content = (
+                f"[NOTICE] The egress proxy was blocked ({signal}) and no unused proxy "
+                "remains in the operator pool. The scan is now leaving directly. Report what "
+                "was completed before the block and what remains unreachable; do not retry "
+                "the blocked requests expecting a different result."
+            )
+        else:
+            content = (
+                f"[NOTICE] The egress proxy was blocked ({signal}). The operator pool rotated "
+                f"from {notice.get('previous')} to {notice.get('active')}, whose exit IP is "
+                f"{notice.get('exit_ip')}. Requests that were refused were refused by the "
+                "previous egress, not necessarily by the target: re-run the interrupted step "
+                "once. Do not treat the earlier 403/429/503 as a finding."
+            )
+        input_items.append({"role": "user", "content": content})
 
     def _pause_if_operator_paused(self, context: RunContextWrapper[dict[str, Any]]) -> None:
         coordinator = coordinator_from_context(context.context)
@@ -394,8 +429,10 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         context: RunContextWrapper[dict[str, Any]],
         agent: Agent[dict[str, Any]],  # noqa: ARG002
         tool: Tool,
-        result: object,  # noqa: ARG002
+        result: object,
     ) -> None:
+        if self._auto_rotate_on_block:
+            await self._maybe_rotate_on_block(context, result)
         call_id = getattr(context, "tool_call_id", None)
         start = self._tool_starts.pop(call_id, None) if isinstance(call_id, str) else None
         if start is None:
@@ -409,6 +446,80 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             tool=tool.name,
             duration_ms=round((time.monotonic() - started) * 1000),
         )
+
+    async def _maybe_rotate_on_block(
+        self, context: RunContextWrapper[dict[str, Any]], result: object
+    ) -> None:
+        """Rotate the operator pool when a tool output shows the egress is blocked.
+
+        Rotation never raises into the run: a watcher problem must not break the
+        tool result the agent is waiting for.
+        """
+        try:
+            text = result if isinstance(result, str) else str(result) if result is not None else ""
+            if not text:
+                return
+            ctx = context.context if isinstance(context.context, dict) else {}
+            session = ctx.get("sandbox_session")
+            if session is None:
+                return
+            if self._proxy_watch is None:
+                from strix.tools.proxy_pool.watch import ProxyWatch  # noqa: PLC0415
+
+                self._proxy_watch = ProxyWatch()
+            signal = self._proxy_watch.observe(text[:200_000])
+            if signal is None:
+                return
+            from strix.tools.proxy_pool.watch import (  # noqa: PLC0415
+                BlockKind,
+                kind_of,
+            )
+
+            # A target that answers 403/429/503 to a path is a finding, not a
+            # burned egress. Only a dead proxy, or a block that also breaks a
+            # neutral request, justifies rotating away from the current IP.
+            if kind_of(signal) is not BlockKind.PROXY_FAILURE and await self._egress_alive(
+                session
+            ):
+                self._proxy_watch.reset()
+                return
+            from strix.tools.proxy_pool.tool import (  # noqa: PLC0415
+                ProxyPoolError,
+                rotate_selection,
+            )
+
+            try:
+                payload = await rotate_selection(session, f"block:{signal.value}")
+            except ProxyPoolError:
+                ctx[PROXY_POOL_NOTICE_KEY] = {
+                    "exhausted": True,
+                    "signal": signal.value,
+                }
+                self._proxy_watch.reset()
+                return
+            self._proxy_watch.reset()
+            ctx[PROXY_POOL_NOTICE_KEY] = {"exhausted": False, "signal": signal.value, **payload}
+            logger.info(
+                "Rotated operator pool proxy after %s: %s -> %s",
+                signal.value,
+                payload.get("previous"),
+                payload.get("active"),
+            )
+        except Exception:
+            logger.debug("operator pool block watcher failed", exc_info=True)
+
+    async def _egress_alive(self, session: Any) -> bool:
+        """Return True when a neutral request still succeeds through the proxy."""
+        probe = await session.exec(
+            "bash",
+            "-lc",
+            f"curl -sS -m 10 -o /dev/null -w '%{{http_code}}' {_EGRESS_PROBE_URL}",
+            shell=False,
+            timeout=20,
+        )
+        if not probe.ok():
+            return False
+        return probe.stdout.decode("utf-8", "replace").strip() == "200"
 
     async def on_llm_end(
         self,
