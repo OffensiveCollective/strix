@@ -1,0 +1,34 @@
+---
+title: "Additional local proxy diagnostics"
+description: "Read-only panel availability and certificate-verified loopback HTTPS diagnostics"
+---
+
+These opt-in operator diagnostics are independent of agent and tool routing.
+They do not change the existing HTTP and SOCKS5 health check or session.
+
+## Local panel availability
+
+The module `strix.runtime.proxy_lab_panel` accepts a single loopback port and
+makes one GET request to `/api/status`. It checks for a successful, bounded
+JSON object and prints only a fixed availability result. It does not expose
+response contents, inventory, credentials, addresses, or selection operations.
+It does not interpret a provider-specific schema or follow redirects.
+The Docker tests use a synthetic panel endpoint, not a deployed panel.
+
+## Local HTTPS diagnostics
+
+The module `strix.runtime.proxy_lab_tls_check` accepts a fixed loopback proxy
+port, loopback target port and explicit CA certificate file. The
+`http-connect` mode validates an HTTPS health request through an HTTP CONNECT
+tunnel; the `socks5h` mode uses only the fixed hostname localhost. Certificate
+verification is mandatory. The target path and expected response are fixed.
+The same credential environment variables as the original lab check are used;
+credentials are passed on stdin and never printed. See each module's --help.
+
+Run these checks only in an isolated laboratory, with a trusted local CA
+and fixed local service. A successful result is not proof of Internet egress,
+production proxy availability, or a functioning agent/subagent network path.
+No real panel bridge, routing integration, proxy selection, rotation,
+or external IP test is supplied. The session audit remains available for
+the original fixed HTTP/SOCKS5 diagnostic; the new standalone checks do not
+write to it.
