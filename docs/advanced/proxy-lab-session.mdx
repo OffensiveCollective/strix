@@ -1,0 +1,54 @@
+---
+title: "Local proxy diagnostic session"
+description: "Fixed operator-managed loopback proxy state and audit observations"
+---
+
+This opt-in laboratory module builds on the loopback proxy health check.
+One operator-owned session fixes the protocol and two loopback ports for
+its lifetime. There is no host or target URL field, proxy list, independent
+participant credentials, routing integration, automatic retries, or proxy
+rotation.
+
+The operator explicitly checks connectivity. Local primary and child lab
+participants receive immutable, credential-free status snapshots. The
+session itself stays with the operator; it is not an agent API or a
+security boundary. Observations do not initiate network traffic. A
+failed, unchecked, checking, expired or closed state blocks the lab
+readiness prerequisite. A previously returned snapshot is historical:
+obtain a fresh observation before a new lab step.
+
+The in-memory audit snapshot records ordered status events and reports
+how many older records were discarded after the most recent 128. It
+does not contain credentials or raw exception messages.
+
+For durable local records, pass an existing private directory with
+`--audit-dir` (or `audit_directory=Path(...)` when constructing
+the session). This creates an exclusive SQLite file named
+`proxy-lab-<session_id>.sqlite3` per session. Every event is written
+with a parameterized insert and individually committed before being
+included in the in-memory snapshot. The table `lab_audit_events`
+contains session ID, sequence, timestamp, role, event, health, and
+result; query by sequence after the process has terminated. The database
+retains events beyond the 128-entry memory window. The file is created
+with owner-only mode where supported; on Windows, permissions depend on
+the directory ACL. Use a private, trusted directory, preferably a
+persistent volume when running in a container.
+
+If a configured journal cannot be created or committed, the diagnostic
+fails closed; it does not continue checks or silently replace a missing
+database. A database error is reported without paths, credentials,
+or raw exception text. A failed initialization may leave an empty file.
+There is no automatic file deletion or database rotation. The operator
+manages retention and backups. These records are not tamper-evident or
+a security boundary and their durability depends on the underlying storage.
+Without the optional directory the existing memory-only behavior is
+unchanged.
+
+The optional module `strix.runtime.proxy_lab_session` accepts a single
+loopback protocol and port pair and reads the same credential environment
+variables as the underlying lab check. Use its `--help` for parameters.
+It produces a JSON observation and audit report, returning exit code 0
+only for a successful health check.
+
+The module is not connected to Strix's production agents or subagents,
+Caido, browsers, tools, external targets, or scan network traffic.
