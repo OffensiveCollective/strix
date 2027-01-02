@@ -1,0 +1,199 @@
+---
+title: "Operator Proxy Pool"
+description: "Route a scan through an operator-maintained proxy pool, with automatic rotation when the egress is blocked."
+---
+
+The proxy pool tools let an operator keep a list of proxies outside Strix, in the
+panel they already run, and let a scan use that list as its egress. The panel is
+the only source of truth: Strix never stores a proxy list of its own.
+
+Every tool result carries a `host:port` identifier and a masked URL. Proxy
+credentials never appear in a tool result, a log line, or the run report.
+
+## Requirements
+
+- **Opt in first.** The tools are only registered when `STRIX_PROXY_POOL=1`.
+  Without it a scan keeps exactly the tool set it had before, with no extra
+  prompt cost.
+- A panel reachable from inside the sandbox. The default endpoint is
+  `http://host.docker.internal:8099/api/status`, which Docker Desktop forwards to
+  the host's loopback. Override it with `STRIX_PROXY_POOL_PANEL_URL`.
+- The panel document must expose `state`, `proxies[]` with a `url` per entry, and
+  a `live` map keyed by that URL carrying `ok`, `ms` and `ip`.
+
+## Tools
+
+| Tool | Effect |
+|---|---|
+| `proxy_pool_list` | Lists the advertised proxies with liveness, latency and the exit IP each one reports. Marks the active one and the burned ones. |
+| `proxy_pool_use` | Routes the scan through one proxy, identified by `host:port`. |
+| `proxy_pool_rotate` | Burns the active proxy and moves to the fastest live proxy that is not burned. Fails closed when the pool is exhausted. |
+| `proxy_pool_status` | Reports the active proxy, the burned list and the exit IP the sandbox actually uses. |
+
+The selection is shared by the root agent and every sub-agent of the scan. A
+sub-agent inherits the proxy that was active when it started and can rotate on
+its own; the change applies to the whole scan.
+
+## Routing modes
+
+Caido takes the pool proxy as its **upstream proxy**. Shell traffic still enters
+Caido first, so every request stays in the sitemap and can be replayed with
+`repeat_request`. `proxy_pool_use` reports `routing: "caido"` when the upstream
+is in place.
+
+If Caido refuses the upstream, the tool **fails closed**: it raises a clear
+error and the scan is not moved to any egress the operator did not choose. There
+is no shell-profile fallback, because a profile would put the proxy credentials
+in a file the agent can read and would bypass the capture.
+
+The call is made from the host process through the Caido client Strix already
+holds, so no credential, token or request body ever reaches the sandbox. Errors
+are reported as a local classification; Caido's own message is not forwarded,
+because it can echo the request input.
+
+Caido exposes its upstream through GraphQL (`createUpstreamProxySocks`,
+`createUpstreamProxyHttp` and their update/toggle/delete counterparts). The pool
+upstream is created once and updated in place on each rotation, so the pool does
+not accumulate stale upstreams. When the pool is exhausted the upstream is
+deleted and the scan returns to direct egress.
+
+## When the pool rotates on its own
+
+`RunHooks.on_tool_end` inspects every tool result for egress-block evidence:
+
+- A CDN interstitial, an access-denied page, a captcha, or Caido's own
+  proxy-failure page rotate immediately. When Caido's upstream is unreachable the
+  sandbox sees a `502` from Caido, not a curl proxy error.
+- A bare `403`/`429`/`503` never rotates on its own. In a pentest a `403` is a
+  finding, so the watcher first sends a neutral request through the current
+  proxy. If that succeeds, the egress is healthy and the block came from the
+  target; nothing rotates. Only when the neutral request also fails does the
+  pool rotate.
+
+After a rotation the next LLM turn receives one notice saying which proxy
+changed, that the earlier `403`/`429`/`503` came from the previous egress, and
+to re-run the interrupted step once. Exhausting the pool leaves the scan on
+direct egress and says so.
+
+The watcher does nothing unless the scan has already selected a proxy.
+
+## Run report
+
+`run.json` gains a `proxy_pool` array with one entry per selection or rotation:
+
+```json
+[
+  {
+    "at": "2027-01-01T16:32:39.606526+00:00",
+    "event": "select",
+    "agent_id": "9f02562d",
+    "proxy_id": "65.111.20.162:3129",
+    "exit_ip": "65.111.20.162",
+    "reason": null,
+    "routing": "caido"
+  },
+  {
+    "at": "2027-01-01T16:33:11.772477+00:00",
+    "event": "rotate",
+    "agent_id": "9f02562d",
+    "proxy_id": "209.50.161.234:3129",
+    "exit_ip": "209.50.161.234",
+    "reason": "blocked",
+    "routing": "caido"
+  }
+]
+```
+
+Entries never contain a proxy URL, so a shared report does not leak credentials.
+`event`, `reason` and `routing` are validated against closed sets before they are
+stored: an unknown reason or routing state is dropped rather than written.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `STRIX_PROXY_POOL` | `0` | Registers the four pool tools. Off by default. |
+| `STRIX_PROXY_POOL_ON_EXHAUST` | `stop` | What to do once every pool proxy is burned: `stop` aborts the scan, `direct` continues on direct egress. |
+| `STRIX_PROXY_POOL_PANEL_URL` | `http://host.docker.internal:8099/api/status` | Panel status endpoint, read from inside the sandbox. |
+
+The panel request is sent with `--noproxy *`: the sandbox sets `http_proxy` to
+Caido, and routing the inventory through a proxy returns non-JSON bodies.
+
+The inventory is read from the host process first, so on a deployment where the
+panel is reachable from the host no credential-bearing document ever enters the
+sandbox. Where it is not — the panel bound to the Windows loopback while Strix
+runs in WSL is the common case — the read falls back to one `curl` inside the
+sandbox: the panel response then transits the sandbox before it is parsed,
+although only masked views are ever persisted or returned and the raw body is
+never written anywhere.
+
+**Closing that path.** Publish the panel to the WSL interface with a read-only
+relay bound to that one address and restricted to `GET /api/status`, then point
+`STRIX_PROXY_PANEL_HOST` / `STRIX_PROXY_PANEL_PORT` at it. The host read then
+succeeds and the sandbox fallback never executes. Do not bind the panel itself
+to a wider interface: it has no authentication and answers with proxy
+credentials.
+
+## When the pool is exhausted
+
+When every advertised proxy has been burned the upstream is removed. Losing the
+authorized egress changes the conditions of the engagement, so the default is to
+**stop**: `STRIX_PROXY_POOL_ON_EXHAUST=stop` aborts the scan with a clear error.
+An operator who prefers to continue can set it to `direct`.
+
+The state records `mode: "direct"` only when Caido confirmed the removal and
+`mode: "unverified"` when it did not, so the run report never claims a routing
+state that was not observed. One `exhausted` event is written to `run.json` by
+the rotation itself, whichever caller triggered it, and it carries the confirmed
+`routing` value. Under `direct` the agent's notice says the scan is leaving
+directly only when that was confirmed; otherwise it says the routing is
+unverified. Under `stop` the scan ends instead of receiving a notice.
+
+Two details matter for the stop to be real:
+
+- **The stop is scan-wide.** The flag lives on the coordinator, which every agent
+  shares by reference, not on one agent's context — sub-agents start from a copy
+  of their parent's context, so a per-agent flag would stop one agent and leave
+  the rest probing. Both the next model turn and the next tool call abort.
+- **The egress is not torn down before the stop.** Under `stop` the upstream is
+  left exactly as it was, so no request can slip out through a route the
+  operator did not authorize while the scan is shutting down. Removal happens
+  only under `direct`, and only when Caido answers with the id of the upstream it
+  deleted; an empty or ambiguous answer keeps the state `unverified`.
+
+## Sandbox state
+
+The selection lives in `/workspace/.strix-proxy-pool/state.json`:
+
+```json
+{
+  "active_id": "209.50.161.234:3129",
+  "burned": ["65.111.20.162:3129"],
+  "history": [{"id": "65.111.20.162:3129", "event": "selected"}],
+  "mode": "caido",
+  "caido_upstream_id": "3",
+  "caido_kind": "http"
+}
+```
+
+It holds identifiers only. The proxy credentials live in the Caido upstream
+configuration, on the host, and are never written inside the sandbox.
+The file is treated as untrusted when read: `history[].event` must be one of the
+events this tooling writes (`selected`, or `rotated:` plus a known reason), and
+anything else is discarded.
+
+## Limits
+
+- **One egress for the whole scan.** All agents, root and children, share the
+  active proxy. There is no per-agent egress, and there cannot be with a single
+  Caido instance, whose upstream is instance-scoped rather than per client.
+- **No automatic failover between pool and Caido.** If the panel is unreachable
+  the tools fail with a clear error; they never invent a proxy.
+- **No direct-egress fallback.** If Caido cannot take the upstream the tools
+  refuse to apply the proxy rather than silently leaving from another address.
+- **Pool exhaustion stops the scan by default.** Continuing on direct egress is
+  an explicit operator choice (`STRIX_PROXY_POOL_ON_EXHAUST=direct`), recorded
+  and reported; it never happens silently.
+- **Prompt caching and session state.** Rotating changes the source IP, so the
+  target may invalidate a session. Re-authenticate after a rotation if the
+  engagement depends on it.

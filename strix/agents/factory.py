@@ -58,6 +58,12 @@ from strix.tools.proxy.tools import (
     view_request,
     view_sitemap_entry,
 )
+from strix.tools.proxy_pool.tool import (
+    proxy_pool_list,
+    proxy_pool_rotate,
+    proxy_pool_status,
+    proxy_pool_use,
+)
 from strix.tools.reporting.tool import (
     create_dependency_report,
     create_vulnerability_report,
@@ -708,6 +714,30 @@ _PROXY_TOOLS: tuple[Tool, ...] = (
     view_sitemap_entry,
     scope_rules,
 )
+# Opt-in operator proxy pool tools; see ``build_strix_agent``.
+_PROXY_POOL_TOOLS: tuple[Tool, ...] = (
+    proxy_pool_list,
+    proxy_pool_use,
+    proxy_pool_rotate,
+    proxy_pool_status,
+)
+
+
+def proxy_pool_tools(enabled: bool | None = None) -> tuple[Tool, ...]:
+    """Return the operator proxy pool tools only when the feature is switched on.
+
+    ``None`` reads the installation setting. A scan that does not use the pool
+    must keep exactly the tool set it had before, so nothing is added by default.
+    """
+    if enabled is None:
+        try:
+            enabled = bool(load_settings().runtime.proxy_pool)
+        except Exception:  # noqa: BLE001 - a settings problem must not break a scan
+            logger.debug("could not read the proxy pool setting", exc_info=True)
+            enabled = False
+    return _PROXY_POOL_TOOLS if enabled else ()
+
+
 _BASE_TOOLS: tuple[Tool, ...] = (
     think,
     load_skill,
@@ -874,6 +904,11 @@ def build_strix_agent(
             finish_tool = _without_coverage_step(finish_scan)
     if not proxy_tools:
         base_tools = [t for t in base_tools if t not in _PROXY_TOOLS]
+    # The operator proxy pool is opt-in: without an explicit setting the agent
+    # never sees these tools, so a scan that does not use the pool keeps exactly
+    # the tool set (and prompt) it had before.
+    if proxy_tools:
+        base_tools = [*base_tools, *proxy_pool_tools()]
     spawn_tool = _with_effort_scale(create_agent, effort_levels)
     base_tools = [spawn_tool if t is create_agent else t for t in base_tools]
     if is_root:

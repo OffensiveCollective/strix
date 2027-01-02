@@ -1124,6 +1124,49 @@ def record_tool_call(
     )
 
 
+def record_proxy_event(
+    *,
+    event: str,
+    agent_id: str | None,
+    proxy_id: str | None,
+    exit_ip: str | None = None,
+    reason: str | None = None,
+    routing: str | None = None,
+) -> None:
+    """One egress-proxy change, kept in run.json's ``proxy_pool``.
+
+    Every field is validated before it is stored. The report is shared, so a
+    field that arrives unvalidated could carry a credential or arbitrary text
+    from the environment; none of these fields is ever a proxy URL.
+    """
+    from strix.tools.proxy_pool import contract
+
+    if event not in contract.AUDIT_EVENTS:
+        return
+    safe_agent = (
+        agent_id if isinstance(agent_id, str) and contract.AGENT_ID.match(agent_id) else None
+    )
+    safe_proxy = (
+        proxy_id if isinstance(proxy_id, str) and contract.PROXY_ID.match(proxy_id) else None
+    )
+    safe_reason = contract.safe_rotate_reason(reason)
+    safe_routing = contract.safe_routing(routing)
+    report_state = get_global_report_state()
+    if report_state is None:
+        return
+    report_state.run_record.setdefault("proxy_pool", []).append(
+        {
+            "at": datetime.now(UTC).isoformat(),
+            "event": event,
+            "agent_id": safe_agent,
+            "proxy_id": safe_proxy,
+            "exit_ip": contract.safe_ip(exit_ip),
+            "reason": safe_reason,
+            "routing": safe_routing,
+        }
+    )
+
+
 def record_openrouter_provider(provider: Any, usage: Any) -> None:
     """Tally which upstream provider served a stream, from its final usage chunk.
 

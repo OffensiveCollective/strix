@@ -231,6 +231,15 @@ class RuntimeSettings(BaseSettings):
     backend: str = Field(default="docker", alias="STRIX_RUNTIME_BACKEND")
     # Max screenshot/image tool outputs kept live per agent context (0 = none).
     max_context_images: int = Field(default=3, ge=0, alias="STRIX_MAX_CONTEXT_IMAGES")
+    # Operator proxy pool tools. Off by default: a scan that does not use the
+    # pool must not pay for the extra tools in its prompt.
+    proxy_pool: bool = Field(default=False, alias="STRIX_PROXY_POOL")
+    # What a scan does once every pool proxy has been burned. ``stop`` is the
+    # default: the authorized egress is gone, so continuing on a direct
+    # connection is the operator's call, not the scan's.
+    proxy_pool_on_exhaust: Literal["stop", "direct"] = Field(
+        default="stop", alias="STRIX_PROXY_POOL_ON_EXHAUST"
+    )
 
 
 class TelemetrySettings(BaseSettings):

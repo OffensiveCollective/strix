@@ -45,6 +45,26 @@ def test_register_agent_tools_is_deduped() -> None:
     assert factory.registered_agent_tools() == (tool,)
 
 
+def test_proxy_pool_tools_are_absent_unless_enabled() -> None:
+    names = {tool.name for tool in factory._BASE_TOOLS} | {
+        tool.name for tool in factory._PROXY_TOOLS
+    }
+
+    assert not {name for name in names if name.startswith("proxy_pool_")}
+    assert factory.proxy_pool_tools(False) == ()
+
+
+def test_proxy_pool_tools_appear_when_enabled() -> None:
+    enabled = {tool.name for tool in factory.proxy_pool_tools(True)}
+
+    assert enabled == {
+        "proxy_pool_list",
+        "proxy_pool_use",
+        "proxy_pool_rotate",
+        "proxy_pool_status",
+    }
+
+
 def test_registered_tools_appear_before_lifecycle_tool() -> None:
     tool = _tool("extra")
     factory.register_agent_tools(tool)

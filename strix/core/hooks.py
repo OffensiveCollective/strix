@@ -12,6 +12,7 @@ from agents.lifecycle import RunHooks
 
 from strix.core.agents import BudgetPolicy, coordinator_from_context
 from strix.report.state import get_global_report_state, record_tool_call
+from strix.tools.proxy_pool.contract import scan_stop_reason, stop_scan
 
 
 if TYPE_CHECKING:
@@ -24,10 +25,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _proxy_pool_enabled() -> bool:
+    """Whether the operator proxy pool is switched on for this installation."""
+    try:
+        from strix.config import load_settings  # noqa: PLC0415
+
+        return bool(load_settings().runtime.proxy_pool)
+    except Exception:  # noqa: BLE001 - a settings problem must not break the scan
+        logger.debug("could not read the proxy pool setting", exc_info=True)
+        return False
+
+
 LLM_TURN_KEY = "llm_turn"
+# Set by the block watcher when the pool rotated; read by the next LLM start.
+PROXY_POOL_NOTICE_KEY = "proxy_pool_notice"
 # ``run_strix_scan(subagent_turn_limits=...)``, and the limit it gives one sub-agent.
 SUBAGENT_TURN_LIMITS_KEY = "subagent_turn_limits"
 TURN_LIMIT_KEY = "turn_limit"
+# Neutral endpoint used to tell a burned egress from a target answering an error.
+_EGRESS_PROBE_URL = "https://api.ipify.org"
 # The effort model a sub-agent runs on.
 LLM_MODEL_KEY = "llm_model"
 # A sub-agent's finish tool when it is not agent_finish, set on the context it is spawned with.
@@ -189,6 +205,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         interactive: bool = False,
         budget_policy: BudgetPolicy = "stop",
         record_tool_timings: bool = False,
+        auto_rotate_on_block: bool = True,
     ) -> None:
         _validate_budget(max_budget_usd)
         if max_turns is not None and max_turns <= 0:
@@ -203,6 +220,11 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         self._budget_policy: BudgetPolicy = budget_policy
         self._record_tool_timings = record_tool_timings
         self._tool_starts: dict[str, tuple[datetime, float]] = {}
+        # The operator proxy pool is opt-in: without the setting the watcher
+        # never runs, so a scan that does not use the pool behaves exactly as
+        # before.
+        self._auto_rotate_on_block = auto_rotate_on_block and _proxy_pool_enabled()
+        self._proxy_watch: Any = None
 
     @property
     def max_budget_usd(self) -> float | None:
@@ -229,6 +251,12 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         system_prompt: str | None,  # noqa: ARG002
         input_items: list[TResponseInputItem],
     ) -> None:
+        stop_reason = scan_stop_reason(context.context)
+        if stop_reason:
+            # The pool ran out under an operator policy of stopping the scan.
+            from strix.tools.proxy_pool.tool import PoolExhaustedStopError  # noqa: PLC0415
+
+            raise PoolExhaustedStopError(str(stop_reason), stop=True)
         self._pause_if_operator_paused(context)
         if self._budget_policy == "pause":
             self._pause_if_limited(context)
@@ -237,8 +265,46 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             self._maybe_warn_turns(context, input_items)
             self._maybe_warn_soft_turn_limit(context, input_items)
             self._maybe_warn_budget(context, input_items)
+            self._maybe_notify_proxy_rotation(context, input_items)
         except Exception:
             logger.exception("budget/turn warning injection failed")
+
+    def _maybe_notify_proxy_rotation(
+        self,
+        context: RunContextWrapper[dict[str, Any]],
+        input_items: list[TResponseInputItem],
+    ) -> None:
+        """Tell the agent that the egress proxy changed underneath it."""
+        notice = context.context.pop(PROXY_POOL_NOTICE_KEY, None)
+        if not isinstance(notice, dict):
+            return
+        signal = notice.get("signal", "blocked")
+        if notice.get("exhausted"):
+            routing = notice.get("routing")
+            if routing == "direct":
+                egress = (
+                    "The scan is now leaving directly (no pool proxy), as the operator configured."
+                )
+            else:
+                egress = (
+                    "The egress routing could NOT be confirmed: treat the connection as "
+                    "unverified and do not assume the pool egress is gone."
+                )
+            content = (
+                f"[NOTICE] The egress proxy was blocked ({signal}) and no unused proxy "
+                f"remains in the operator pool. {egress} Report what was completed "
+                "before the block and what remains unreachable; do not retry the "
+                "blocked requests expecting a different result."
+            )
+        else:
+            content = (
+                f"[NOTICE] The egress proxy was blocked ({signal}). The operator pool rotated "
+                f"from {notice.get('previous')} to {notice.get('active')}, whose exit IP is "
+                f"{notice.get('exit_ip')}. Requests that were refused were refused by the "
+                "previous egress, not necessarily by the target: re-run the interrupted step "
+                "once. Do not treat the earlier 403/429/503 as a finding."
+            )
+        input_items.append({"role": "user", "content": content})
 
     def _pause_if_operator_paused(self, context: RunContextWrapper[dict[str, Any]]) -> None:
         coordinator = coordinator_from_context(context.context)
@@ -385,6 +451,13 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         agent: Agent[dict[str, Any]],  # noqa: ARG002
         tool: Tool,  # noqa: ARG002
     ) -> None:
+        stop_reason = scan_stop_reason(context.context)
+        if stop_reason:
+            # A stopped scan must not run further tools either: an in-flight
+            # agent could otherwise keep probing without an authorized egress.
+            from strix.tools.proxy_pool.tool import PoolExhaustedStopError  # noqa: PLC0415
+
+            raise PoolExhaustedStopError(str(stop_reason), stop=True)
         call_id = getattr(context, "tool_call_id", None)
         if self._record_tool_timings and isinstance(call_id, str):
             self._tool_starts[call_id] = (datetime.now(UTC), time.monotonic())
@@ -394,21 +467,149 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         context: RunContextWrapper[dict[str, Any]],
         agent: Agent[dict[str, Any]],  # noqa: ARG002
         tool: Tool,
-        result: object,  # noqa: ARG002
+        result: object,
     ) -> None:
         call_id = getattr(context, "tool_call_id", None)
         start = self._tool_starts.pop(call_id, None) if isinstance(call_id, str) else None
-        if start is None:
+        if start is not None:
+            started_at, started = start
+            ctx = context.context if isinstance(context.context, dict) else {}
+            agent_id = ctx.get("agent_id")
+            record_tool_call(
+                started_at=started_at,
+                agent_id=agent_id if isinstance(agent_id, str) else None,
+                tool=tool.name,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+        # The watcher runs after the timing is recorded so it cannot skew the
+        # metrics, and only when this scan actually opted into the pool.
+        if self._auto_rotate_on_block:
+            await self._maybe_rotate_on_block(context, result)
+
+    async def _maybe_rotate_on_block(
+        self, context: RunContextWrapper[dict[str, Any]], result: object
+    ) -> None:
+        """Rotate the operator pool when a tool output shows the egress is blocked.
+
+        A watcher problem never breaks the tool result the agent is waiting for.
+        The one exception is the operator's stop-on-exhaustion policy: that error
+        is raised on purpose so the scan does not keep going without an
+        authorized egress.
+        """
+        try:
+            await self._rotate_on_block(context, result)
+        except Exception as error:
+            from strix.tools.proxy_pool.tool import PoolExhaustedStopError  # noqa: PLC0415
+
+            if isinstance(error, PoolExhaustedStopError):
+                raise
+            logger.debug("operator pool block watcher failed", exc_info=True)
+
+    async def _rotate_on_block(  # noqa: PLR0911 - each early return is a distinct outcome
+        self, context: RunContextWrapper[dict[str, Any]], result: object
+    ) -> None:
+        text = result if isinstance(result, str) else str(result) if result is not None else ""
+        if not text:
             return
-        started_at, started = start
         ctx = context.context if isinstance(context.context, dict) else {}
-        agent_id = ctx.get("agent_id")
-        record_tool_call(
-            started_at=started_at,
-            agent_id=agent_id if isinstance(agent_id, str) else None,
-            tool=tool.name,
-            duration_ms=round((time.monotonic() - started) * 1000),
+        session = ctx.get("sandbox_session")
+        if session is None:
+            return
+        if self._proxy_watch is None:
+            from strix.tools.proxy_pool.watch import ProxyWatch  # noqa: PLC0415
+
+            self._proxy_watch = ProxyWatch()
+        signal = self._proxy_watch.observe(text[:200_000])
+        if signal is None:
+            return
+        from strix.tools.proxy_pool.tool import pool_is_active  # noqa: PLC0415
+
+        # Nothing to rotate when the scan never opted into the pool. This is
+        # an in-process check: no sandbox call on every tool result.
+        if not pool_is_active(session):
+            self._proxy_watch.reset()
+            return
+        from strix.tools.proxy_pool.watch import (  # noqa: PLC0415
+            BlockKind,
+            kind_of,
         )
+
+        # A target that answers 403/429/503 to a path is a finding, not a
+        # burned egress. Only a dead proxy, or a block that also breaks a
+        # neutral request, justifies rotating away from the current IP.
+        if kind_of(signal) is not BlockKind.PROXY_FAILURE and await self._egress_alive(session):
+            self._proxy_watch.reset()
+            return
+        from strix.tools.proxy_pool.tool import (  # noqa: PLC0415
+            PoolExhaustedError,
+            PoolExhaustedStopError,
+            ProxyPoolError,
+            resolve_caido_client,
+            rotate_selection,
+        )
+
+        try:
+            client = await resolve_caido_client(ctx)
+        except ProxyPoolError:
+            self._proxy_watch.reset()
+            return
+        agent_id = ctx.get("agent_id") if isinstance(ctx.get("agent_id"), str) else None
+        try:
+            payload = await rotate_selection(session, f"block:{signal.value}", client, agent_id)
+        except PoolExhaustedStopError as error:
+            self._proxy_watch.reset()
+            stop_scan(ctx, str(error))
+            raise
+        except PoolExhaustedError as error:
+            # rotate_selection already wrote the exhausted event, including the
+            # confirmed routing state; only the agent-facing notice is left.
+            self._proxy_watch.reset()
+            ctx[PROXY_POOL_NOTICE_KEY] = {
+                "exhausted": True,
+                "signal": signal.value,
+                "routing": error.routing,
+            }
+            return
+        except ProxyPoolError:
+            # A panel or Caido problem is not exhaustion; leave the pool as
+            # it is and let the next block signal try again.
+            self._proxy_watch.reset()
+            return
+        self._proxy_watch.reset()
+        ctx[PROXY_POOL_NOTICE_KEY] = {"exhausted": False, "signal": signal.value, **payload}
+        try:
+            from strix.report.state import record_proxy_event  # noqa: PLC0415
+
+            record_proxy_event(
+                event="rotate",
+                agent_id=agent_id,
+                proxy_id=payload.get("active"),
+                exit_ip=payload.get("exit_ip"),
+                reason=f"block:{signal.value}",
+                routing=payload.get("routing"),
+            )
+        except Exception:  # noqa: BLE001 - reporting must not break the rotation
+            logger.debug("could not record the proxy rotation", exc_info=True)
+        logger.info(
+            "Rotated operator pool proxy after %s: %s -> %s",
+            signal.value,
+            payload.get("previous"),
+            payload.get("active"),
+        )
+
+    async def _egress_alive(self, session: Any) -> bool:
+        """Return True when a neutral request still succeeds through the proxy."""
+        probe = await session.exec(
+            "bash",
+            "-lc",
+            f"curl -sS -m 10 -o /dev/null -w '%{{http_code}}' {_EGRESS_PROBE_URL}",
+            shell=False,
+            timeout=20,
+        )
+        if not probe.ok():
+            return False
+        observed = str(probe.stdout.decode("utf-8", "replace")).strip()
+        return observed == "200"
 
     async def on_llm_end(
         self,

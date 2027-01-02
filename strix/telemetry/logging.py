@@ -58,6 +58,17 @@ _NOISY_LIBS: tuple[str, ...] = (
     "anthropic",
 )
 
+# Third-party transports that can echo request and response payloads at DEBUG.
+# The Caido GraphQL client reads proxy credentials, so its transport loggers are
+# capped whatever the operator sets for the rest of the scan.
+_CREDENTIAL_BEARING_LIBS: tuple[str, ...] = (
+    "caido_sdk_client",
+    "gql",
+    "graphql",
+    "graphql.transport",
+    "websockets",
+)
+
 
 _HANDLER_TAG = "_strix_scan_handler"
 _STREAM_TAG = "_strix_stream_handler"
@@ -98,6 +109,8 @@ def configure_dependency_logging() -> None:
 
     logging.getLogger("asyncio").setLevel(logging.CRITICAL)
     logging.getLogger("asyncio").propagate = False
+    for sensitive in _CREDENTIAL_BEARING_LIBS:
+        logging.getLogger(sensitive).setLevel(logging.WARNING)
     warnings.filterwarnings("ignore", category=RuntimeWarning, module="asyncio")
     _route_unraisable_to_log()
     _silence_pty_threshold_warning()
