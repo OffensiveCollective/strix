@@ -114,6 +114,23 @@ async def _caido_client(ctx: RunContextWrapper) -> Any:
     return await resolve_caido_client(ctx.context if isinstance(ctx.context, dict) else {})
 
 
+def _context_dict(ctx: RunContextWrapper) -> dict[str, Any]:
+    inner = ctx.context
+    return inner if isinstance(inner, dict) else {}
+
+
+def _refuse_when_stopped(ctx: RunContextWrapper) -> None:
+    """Refuse a pool call once the scan was stopped for losing its egress."""
+    reason = contract.scan_stop_reason(_context_dict(ctx))
+    if reason:
+        raise PoolExhaustedStopError(reason, stop=True)
+
+
+def mark_scan_stopped(ctx: RunContextWrapper, error: PoolExhaustedStopError) -> None:
+    """Record the stop on the shared coordinator so every agent sees it."""
+    contract.stop_scan(_context_dict(ctx), str(error))
+
+
 def _record(
     event: str,
     agent_id: str | None,
@@ -342,6 +359,17 @@ def next_candidate(status: PanelStatus, burned: list[str]) -> ProxyEndpoint | No
     return candidates[0]
 
 
+def observed_exit_ip(raw: bytes | str) -> str | None:
+    """Return the probe's address only when the probe actually printed one.
+
+    The probe runs through the selected proxy, so its output is whatever the
+    remote side sent. Anything that is not a plain IP address is discarded
+    instead of being reported as the observed exit.
+    """
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    return contract.safe_ip(text.strip())
+
+
 def _summarize(status: PanelStatus, state: dict[str, Any]) -> dict[str, Any]:
     active = state.get("active_id")
     return {
@@ -386,6 +414,29 @@ async def rotate_selection(
     chosen = next_candidate(status, burned)
     if chosen is None:
         clear_pool_active(session)
+        if _on_exhaust_policy() == "stop":
+            # Stop first, tear down later: the egress configuration is left
+            # exactly as it is so no request can slip out through a route the
+            # operator did not authorize while the scan is being shut down.
+            await _write_state(session, state)
+            routing = contract.safe_routing(state.get("mode")) or "unverified"
+            _record(
+                "exhausted",
+                agent_id,
+                state.get("active_id"),
+                None,
+                None,
+                routing=routing,
+            )
+            msg = (
+                "Every advertised proxy has been used; the pool is exhausted. Stopping "
+                "the scan: no authorized pool egress remains. The last pool route was "
+                "left in place and has not been removed. Set "
+                "STRIX_PROXY_POOL_ON_EXHAUST=direct to continue on direct egress "
+                "instead."
+            )
+            raise PoolExhaustedStopError(msg, routing=routing, stop=True)
+
         removed = await caido_upstream.clear(
             client, state.get("caido_upstream_id"), state.get("caido_kind")
         )
@@ -397,20 +448,12 @@ async def rotate_selection(
         await _write_state(session, state)
         routing = state["mode"]
         _record("exhausted", agent_id, None, None, None, routing=routing)
-        if _on_exhaust_policy() == "direct":
-            msg = (
-                "Every advertised proxy has been used; the pool is exhausted and no "
-                f"further rotation is possible. Continuing on {routing} egress as the "
-                "operator configured."
-            )
-            raise PoolExhaustedError(msg, routing=routing)
         msg = (
-            "Every advertised proxy has been used; the pool is exhausted. Stopping "
-            "the scan: no authorized pool egress remains. Set "
-            "STRIX_PROXY_POOL_ON_EXHAUST=direct to continue on direct egress "
-            "instead."
+            "Every advertised proxy has been used; the pool is exhausted and no "
+            f"further rotation is possible. Continuing on {routing} egress as the "
+            "operator configured."
         )
-        raise PoolExhaustedStopError(msg, routing=routing, stop=True)
+        raise PoolExhaustedError(msg, routing=routing)
     await _apply(session, client, chosen, state)
     state["active_id"] = chosen.proxy_id
     history = state.get("history") or []
@@ -442,6 +485,7 @@ async def read_active_proxy(session: Any) -> str | None:
 @function_tool
 async def proxy_pool_list(ctx: RunContextWrapper) -> str:
     """List the operator proxy pool and which proxy this scan is using."""
+    _refuse_when_stopped(ctx)
     session = _session(ctx)
     status = await _fetch(session)
     state = await _read_state(session)
@@ -458,6 +502,7 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
         proxy_id: Proxy identifier as ``host:port``, exactly as returned by
             proxy_pool_list.
     """
+    _refuse_when_stopped(ctx)
     session = _session(ctx)
     status = await _fetch(session)
     proxy = _find(status, proxy_id)
@@ -505,6 +550,7 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
             Use ``blocked`` for a burned egress or ``dead`` when it stops
             answering.
     """
+    _refuse_when_stopped(ctx)
     session = _session(ctx)
     client = await _caido_client(ctx)
     if reason not in ("blocked", "dead"):
@@ -513,11 +559,9 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     try:
         payload = await rotate_selection(session, reason, client, _agent_id(ctx))
     except PoolExhaustedStopError as error:
-        # Remember the decision so the next model turn stops the scan instead of
-        # letting the agent work around a spent pool.
-        inner = ctx.context if isinstance(ctx.context, dict) else None
-        if inner is not None:
-            inner[contract.PROXY_STOP_KEY] = str(error)
+        # Record the decision on the shared coordinator so every agent of the
+        # scan stops, not just this one.
+        mark_scan_stopped(ctx, error)
         raise
     _record(
         "rotate",
@@ -533,6 +577,7 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
 @function_tool
 async def proxy_pool_status(ctx: RunContextWrapper) -> str:
     """Report the active pool proxy and the exit IP this sandbox actually uses."""
+    _refuse_when_stopped(ctx)
     session = _session(ctx)
     state = await _read_state(session)
     probe = await _run(
@@ -542,13 +587,15 @@ async def proxy_pool_status(ctx: RunContextWrapper) -> str:
         "curl -sS -m 15 https://api.ipify.org || true",
         timeout=25,
     )
-    observed = probe.stdout.decode("utf-8", "replace").strip() if probe.ok() else ""
+    # The probe output is untrusted: only a real address is reported as the
+    # observed exit IP, never whatever the response happened to contain.
+    observed = observed_exit_ip(probe.stdout) if probe.ok() else None
     return json.dumps(
         {
             "active": state.get("active_id"),
             "routing": state.get("mode"),
             "burned": state.get("burned", []),
-            "observed_exit_ip": observed or None,
+            "observed_exit_ip": observed,
             "history": state.get("history", [])[-5:],
         },
         indent=2,

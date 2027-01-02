@@ -49,8 +49,11 @@ PROXY_ID = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
 AGENT_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 UPSTREAM_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# Set on the run context when exhaustion must stop the scan; read by the hooks.
-PROXY_STOP_KEY = "proxy_pool_stop"
+# Set on the run coordinator when exhaustion must stop the scan. It lives on the
+# coordinator, not on one agent's context, because every sub-agent starts from a
+# copy of its parent context: a per-agent flag would only stop one agent while
+# the rest of the scan kept working without an authorized egress.
+PROXY_STOP_ATTR = "proxy_pool_stop_reason"
 
 
 def safe_ip(value: object) -> str | None:
@@ -134,3 +137,38 @@ def safe_history_event(value: object) -> str | None:
     if isinstance(value, str) and value in HISTORY_EVENTS:
         return value
     return None
+
+
+def stop_scan(context: object, reason: str) -> None:
+    """Record that this scan must stop, on the object every agent shares.
+
+    Sub-agents receive a copy of their parent's context dict, so the flag has to
+    live on the coordinator, which is shared by reference across the whole scan.
+    When there is no coordinator the flag falls back to the context dict: that
+    only covers one agent, but it is still better than letting it continue.
+    """
+    if not isinstance(context, dict):
+        return
+    coordinator = context.get("coordinator")
+    if coordinator is not None:
+        try:
+            setattr(coordinator, PROXY_STOP_ATTR, reason)
+        except (AttributeError, TypeError):
+            context[PROXY_STOP_ATTR] = reason
+        else:
+            return
+    else:
+        context[PROXY_STOP_ATTR] = reason
+
+
+def scan_stop_reason(context: object) -> str | None:
+    """Return the reason this scan was stopped for the pool, if any."""
+    if not isinstance(context, dict):
+        return None
+    coordinator = context.get("coordinator")
+    if coordinator is not None:
+        reason = getattr(coordinator, PROXY_STOP_ATTR, None)
+        if isinstance(reason, str) and reason:
+            return reason
+    reason = context.get(PROXY_STOP_ATTR)
+    return reason if isinstance(reason, str) and reason else None

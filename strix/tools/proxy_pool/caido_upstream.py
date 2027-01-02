@@ -126,15 +126,23 @@ async def apply(client: Any, proxy: ProxyEndpoint, upstream_id: str | None) -> d
 
 
 async def clear(client: Any, upstream_id: str | None, kind: str | None) -> bool:
-    """Remove the pool upstream and report whether Caido confirmed the removal."""
+    """Remove the pool upstream, reporting only a positive confirmation.
+
+    ``True`` means Caido named the upstream it deleted. An empty or ambiguous
+    answer, or not having an upstream id to ask about, is *not* evidence that the
+    egress left the pool, so it reports ``False`` and the caller must stay on
+    ``unverified``.
+    """
     if not upstream_id:
-        return True
+        return False
     mutation = _DELETE.get(kind or "socks")
     if mutation is None:
         return False
     try:
-        await _execute(client, mutation, {"id": upstream_id})
+        data = await _execute(client, mutation, {"id": upstream_id})
     except CaidoUpstreamError:
         logger.debug("could not remove the pool upstream from Caido")
         return False
-    return True
+    payload = data.get("deleteUpstreamProxySocks") or data.get("deleteUpstreamProxyHttp")
+    deleted = (payload or {}).get("deletedProxyId")
+    return isinstance(deleted, str) and bool(deleted)

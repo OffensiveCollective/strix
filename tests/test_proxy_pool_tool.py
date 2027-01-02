@@ -287,8 +287,10 @@ def test_exhaustion_stops_the_scan_under_the_default_policy(
         tool, "_record", lambda *args, **kwargs: recorded.append({"args": args, **kwargs})
     )
     monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "stop")
+    cleared: list[Any] = []
 
-    async def _clear(*_args: Any, **_kwargs: Any) -> bool:
+    async def _clear(*args: Any, **_kwargs: Any) -> bool:
+        cleared.append(args)
         return True
 
     monkeypatch.setattr(tool.caido_upstream, "clear", _clear)
@@ -297,11 +299,33 @@ def test_exhaustion_stops_the_scan_under_the_default_policy(
         run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
 
     assert caught.value.stop is True
-    assert caught.value.routing == "direct"
     assert recorded and recorded[0]["args"][0] == "exhausted"
-    assert recorded[0]["routing"] == "direct"
+    assert not cleared, "the egress must not be removed before the scan stops"
+    assert recorded[0]["routing"] in ("caido", "unverified")
 
 
 def test_unknown_rotation_reason_is_rejected(session: FakeSession) -> None:
     with pytest.raises(tool.ProxyPoolError):
         run(tool.rotate_selection(session, "made-up", object(), "agent-1"))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "<html>blocked</html>",
+        "198.51.100.10 extra",
+        "fe80::1%eth0",
+        "",
+        "999.1.1.1",
+    ],
+)
+def test_observed_exit_ip_discards_anything_that_is_not_an_address(raw: str) -> None:
+    assert tool.observed_exit_ip(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("198.51.100.10\n", "198.51.100.10"), ("2001:db8::1", "2001:db8::1")],
+)
+def test_observed_exit_ip_accepts_a_plain_address(raw: str, expected: str) -> None:
+    assert tool.observed_exit_ip(raw) == expected

@@ -12,7 +12,7 @@ from agents.lifecycle import RunHooks
 
 from strix.core.agents import BudgetPolicy, coordinator_from_context
 from strix.report.state import get_global_report_state, record_tool_call
-from strix.tools.proxy_pool.contract import PROXY_STOP_KEY
+from strix.tools.proxy_pool.contract import scan_stop_reason, stop_scan
 
 
 if TYPE_CHECKING:
@@ -251,7 +251,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         system_prompt: str | None,  # noqa: ARG002
         input_items: list[TResponseInputItem],
     ) -> None:
-        stop_reason = context.context.get(PROXY_STOP_KEY)
+        stop_reason = scan_stop_reason(context.context)
         if stop_reason:
             # The pool ran out under an operator policy of stopping the scan.
             from strix.tools.proxy_pool.tool import PoolExhaustedStopError  # noqa: PLC0415
@@ -451,6 +451,13 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         agent: Agent[dict[str, Any]],  # noqa: ARG002
         tool: Tool,  # noqa: ARG002
     ) -> None:
+        stop_reason = scan_stop_reason(context.context)
+        if stop_reason:
+            # A stopped scan must not run further tools either: an in-flight
+            # agent could otherwise keep probing without an authorized egress.
+            from strix.tools.proxy_pool.tool import PoolExhaustedStopError  # noqa: PLC0415
+
+            raise PoolExhaustedStopError(str(stop_reason), stop=True)
         call_id = getattr(context, "tool_call_id", None)
         if self._record_tool_timings and isinstance(call_id, str):
             self._tool_starts[call_id] = (datetime.now(UTC), time.monotonic())
@@ -551,7 +558,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             payload = await rotate_selection(session, f"block:{signal.value}", client, agent_id)
         except PoolExhaustedStopError as error:
             self._proxy_watch.reset()
-            ctx[PROXY_STOP_KEY] = str(error)
+            stop_scan(ctx, str(error))
             raise
         except PoolExhaustedError as error:
             # rotate_selection already wrote the exhausted event, including the
