@@ -3,7 +3,8 @@
 The panel exposes one JSON document at ``/api/status``. This module turns it
 into immutable observations and keeps the embedded proxy credentials inside the
 process: every ``ProxyEndpoint`` hides its ``url`` from ``repr`` and exposes a
-masked form for anything that might be logged or reported.
+canonical, credential-free ``masked_url`` for anything that might be logged,
+reported or returned to the agent.
 
 Only the panel decides which proxies exist and whether they are alive. Nothing
 here rotates, retries, or substitutes a proxy on its own.
@@ -12,14 +13,14 @@ here rotates, retries, or substitutes a proxy on its own.
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+
+from strix.tools.proxy_pool import contract
 
 
 if TYPE_CHECKING:
@@ -33,8 +34,6 @@ MAX_BODY_BYTES = 2_000_000
 STATUS_PATH = "/api/status"
 
 _CREDENTIALS = re.compile(r"//[^/@]*@")
-_ALLOWED_STATES = frozenset({"on", "off"})
-_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
 class PanelError(RuntimeError):
@@ -50,7 +49,12 @@ class PanelResponseError(PanelError):
 
 
 def mask_proxy_url(url: str) -> str:
-    """Return ``url`` without its credentials."""
+    """Return ``url`` without its credentials.
+
+    Kept for callers that hold a URL already known to be well formed; the
+    validated path for panel input is :func:`safe_proxy_url`, which also drops
+    anything after the port.
+    """
     return _CREDENTIALS.sub("//", url)
 
 
@@ -61,49 +65,29 @@ def safe_state(value: object) -> str:
     two states the contract defines. A string that merely *looks* like a token
     is not enough: an unexpected value must not reach a report or a tool result.
     """
-    if isinstance(value, str) and value in _ALLOWED_STATES:
-        return value
-    return "unknown"
+    valid = contract.safe_panel_state(value)
+    return valid if valid is not None else "unknown"
 
 
 def safe_ip(value: object) -> str | None:
     """Return ``value`` only when it is a plain IP address.
 
-    Addresses carrying a scope identifier (``fe80::1%eth0``) are rejected: the
-    contract is an exit IP, and a suffix means the value came from somewhere
-    else.
+    Addresses carrying a scope identifier (``fe80::1%eth0``) or a prefix are
+    rejected: the contract is an exit IP, and a suffix means the value came from
+    somewhere else.
     """
-    if not isinstance(value, str):
-        return None
-    candidate = value.strip()
-    if not candidate or "%" in candidate:
-        return None
-    try:
-        return str(ipaddress.ip_address(candidate))
-    except ValueError:
-        return None
+    return contract.safe_ip(value)
 
 
 def safe_proxy_url(value: object) -> str | None:
     """Return a masked proxy URL, or ``None`` when the value is not one.
 
-    The panel is expected to advertise ``scheme://user:pass@host:port``. Anything
-    that does not parse with an allowed scheme, a host and a port is dropped
-    rather than copied into a result.
+    The panel is expected to advertise ``scheme://user:pass@host:port``. The
+    result is reduced to ``scheme://host:port``: no credentials, no path, no
+    query and no fragment survive, so an unexpected URL cannot smuggle text into
+    a tool result.
     """
-    if not isinstance(value, str) or not value:
-        return None
-    parts = urlsplit(value)
-    if parts.scheme not in _PROXY_SCHEMES or not parts.hostname:
-        return None
-    try:
-        port = parts.port
-    except ValueError:
-        return None
-    if not port or not 1 <= port <= 65535:
-        return None
-    masked = mask_proxy_url(value)
-    return None if _CREDENTIALS.search(masked) else masked
+    return contract.safe_masked_proxy_url(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,18 +104,27 @@ class ProxyEndpoint:
     exit_ip: str | None = None
 
     @property
+    def _endpoint(self) -> tuple[str, str, int] | None:
+        return contract.proxy_endpoint(self.url)
+
+    @property
     def masked_url(self) -> str:
-        return mask_proxy_url(self.url)
+        canonical = contract.safe_masked_proxy_url(self.url)
+        return canonical if canonical is not None else mask_proxy_url(self.url)
 
     @property
     def proxy_id(self) -> str:
         """Stable identifier: ``host:port`` without credentials."""
-        parts = urlsplit(self.url)
-        return f"{parts.hostname}:{parts.port}"
+        endpoint = self._endpoint
+        if endpoint is None:
+            return ""
+        _, host, port = endpoint
+        return f"{host}:{port}"
 
     @property
     def scheme(self) -> str:
-        return urlsplit(self.url).scheme
+        endpoint = self._endpoint
+        return endpoint[0] if endpoint is not None else ""
 
     def connect_url(self, *, dns_remote: bool = True) -> str:
         """URL for a client, promoting socks5 to socks5h to resolve DNS remotely."""
@@ -163,10 +156,6 @@ def _coerce_ms(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _coerce_ip(value: object) -> str | None:
-    return safe_ip(value)
-
-
 def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> PanelStatus:
     """Build a :class:`PanelStatus` from a decoded ``/api/status`` document."""
     if not isinstance(payload, dict):
@@ -184,7 +173,7 @@ def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> Pa
         if not isinstance(entry, dict):
             continue
         url = entry.get("url")
-        if not isinstance(url, str) or "://" not in url:
+        if not isinstance(url, str) or contract.proxy_endpoint(url) is None:
             continue
         info = live.get(url)
         details = info if isinstance(info, dict) else {}
@@ -193,14 +182,14 @@ def parse_status(payload: object, *, fetched_at_unix: float | None = None) -> Pa
                 url=url,
                 alive=details.get("ok") is True,
                 latency_ms=_coerce_ms(details.get("ms")),
-                exit_ip=_coerce_ip(details.get("ip")),
+                exit_ip=contract.safe_ip(details.get("ip")),
             )
         )
 
     return PanelStatus(
         state=safe_state(payload.get("state")),
         current_masked=safe_proxy_url(payload.get("current")),
-        exit_ip=_coerce_ip(payload.get("exit_ip")),
+        exit_ip=contract.safe_ip(payload.get("exit_ip")),
         proxies=tuple(proxies),
         fetched_at_unix=time.time() if fetched_at_unix is None else fetched_at_unix,
     )
@@ -223,17 +212,13 @@ class PanelClient:
         """Read the panel once. Raises :class:`PanelError` on any failure."""
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         try:
-            connection.request(
-                "GET", STATUS_PATH, headers={"Accept": "application/json"}
-            )
+            connection.request("GET", STATUS_PATH, headers={"Accept": "application/json"})
             response = connection.getresponse()
             if response.status != 200:
                 raise PanelResponseError(f"Panel answered HTTP {response.status}")
             body = response.read(MAX_BODY_BYTES + 1)
         except (OSError, http.client.HTTPException) as error:
-            raise PanelUnavailableError(
-                f"Panel {self.host}:{self.port} is unreachable"
-            ) from error
+            raise PanelUnavailableError(f"Panel {self.host}:{self.port} is unreachable") from error
         finally:
             connection.close()
 

@@ -16,16 +16,15 @@ import asyncio
 import io
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Any
 
 from agents import RunContextWrapper, function_tool
 
-from strix.tools.proxy_pool import caido_upstream
+from strix.tools.proxy_pool import caido_upstream, contract
 from strix.tools.proxy_pool.panel_client import (
-    PanelError,
     PanelClient,
+    PanelError,
     PanelStatus,
     ProxyEndpoint,
     parse_status,
@@ -49,6 +48,15 @@ class ProxyPoolError(RuntimeError):
 
 class PoolExhaustedError(ProxyPoolError):
     """Every advertised proxy has been burned."""
+
+    def __init__(self, message: str, *, routing: str | None = None, stop: bool = False) -> None:
+        super().__init__(message)
+        self.routing = routing
+        self.stop = stop
+
+
+class PoolExhaustedStopError(PoolExhaustedError):
+    """The pool is exhausted and the operator's policy is to stop the scan."""
 
 
 # Sessions that currently have a pool proxy applied. The block watcher checks
@@ -106,22 +114,50 @@ async def _caido_client(ctx: RunContextWrapper) -> Any:
     return await resolve_caido_client(ctx.context if isinstance(ctx.context, dict) else {})
 
 
-def _record(event: str, agent_id: str | None, proxy_id: str | None, exit_ip, reason) -> None:
+def _record(
+    event: str,
+    agent_id: str | None,
+    proxy_id: str | None,
+    exit_ip: str | None,
+    reason: str | None,
+    routing: str | None = None,
+) -> None:
     """Best-effort record in run.json; never break a tool call over reporting."""
     try:
         from strix.report.state import record_proxy_event  # noqa: PLC0415
 
         record_proxy_event(
-            event=event, agent_id=agent_id, proxy_id=proxy_id, exit_ip=exit_ip, reason=reason
+            event=event,
+            agent_id=agent_id,
+            proxy_id=proxy_id,
+            exit_ip=exit_ip,
+            reason=reason,
+            routing=routing,
         )
     except Exception:  # noqa: BLE001
         logger.debug("could not record the proxy event", exc_info=True)
 
 
+def _on_exhaust_policy() -> str:
+    """Return ``stop`` or ``direct`` for the pool-exhaustion policy.
+
+    ``stop`` is the default: losing the authorized egress is a change of
+    conditions, so continuing needs the operator to say so. Two settings stop
+    the scan; anything unreadable falls back to the safe choice.
+    """
+    try:
+        from strix.config import load_settings  # noqa: PLC0415
+
+        return load_settings().runtime.proxy_pool_on_exhaust
+    except Exception:  # noqa: BLE001
+        logger.debug("could not read the exhaustion policy", exc_info=True)
+        return "stop"
+
+
 async def _run(session: Any, *argv: str, timeout: int = _EXEC_TIMEOUT) -> Any:
     try:
         return await session.exec(*argv, shell=False, timeout=timeout)
-    except Exception as error:  # noqa: BLE001 - surface a typed, retryable failure
+    except Exception as error:
         msg = "The sandbox did not accept the command; it may still be starting"
         raise ProxyPoolError(msg) from error
 
@@ -131,7 +167,7 @@ async def _panel_url(session: Any) -> str:
     if result.ok():
         override = result.stdout.decode("utf-8", "replace").strip()
         if override:
-            return override
+            return str(override)
     return DEFAULT_PANEL_URL
 
 
@@ -183,10 +219,41 @@ async def _fetch(session: Any) -> PanelStatus:
 
 _MAX_BURNED = 128
 _MAX_HISTORY = 100
-_STATE_MODES = frozenset({"caido", "direct", "unverified"})
 _STATE_KINDS = frozenset({"socks", "http"})
-_PROXY_ID_SHAPE = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
-_UPSTREAM_ID_SHAPE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _state_proxy_id(value: object) -> str | None:
+    if isinstance(value, str) and contract.PROXY_ID.match(value):
+        return value
+    return None
+
+
+def _sanitize_burned(raw: object) -> list[str]:
+    burned: list[str] = []
+    if not isinstance(raw, list):
+        return burned
+    for item in raw:
+        proxy_id = _state_proxy_id(item)
+        if proxy_id is not None and proxy_id not in burned:
+            burned.append(proxy_id)
+        if len(burned) >= _MAX_BURNED:
+            break
+    return burned
+
+
+def _sanitize_history(raw: object) -> list[dict[str, str]]:
+    history: list[dict[str, str]] = []
+    if not isinstance(raw, list):
+        return history
+    for entry in raw[-_MAX_HISTORY:]:
+        if not isinstance(entry, dict):
+            continue
+        proxy_id = _state_proxy_id(entry.get("id"))
+        event = contract.safe_history_event(entry.get("event"))
+        if proxy_id is None or event is None:
+            continue
+        history.append({"id": proxy_id, "event": event})
+    return history
 
 
 def _sanitize_state(raw: object) -> dict[str, Any]:
@@ -194,45 +261,24 @@ def _sanitize_state(raw: object) -> dict[str, Any]:
 
     The state file lives in the sandbox, so anything reading it must treat it as
     untrusted: an unexpected key or value is dropped rather than carried into a
-    later decision or a report.
+    later decision or a report. History events and routing states come from
+    closed sets, so no free text from the sandbox reaches a report.
     """
     if not isinstance(raw, dict):
         return {"active_id": None, "burned": [], "history": []}
-    active = raw.get("active_id")
-    burned: list[str] = []
-    raw_burned = raw.get("burned")
-    if isinstance(raw_burned, list):
-        for item in raw_burned:
-            if isinstance(item, str) and _PROXY_ID_SHAPE.match(item) and item not in burned:
-                burned.append(item)
-            if len(burned) >= _MAX_BURNED:
-                break
-    history: list[dict[str, Any]] = []
-    raw_history = raw.get("history")
-    if isinstance(raw_history, list):
-        for entry in raw_history[-_MAX_HISTORY:]:
-            if not isinstance(entry, dict):
-                continue
-            proxy_id = entry.get("id")
-            event = entry.get("event")
-            if not isinstance(proxy_id, str) or not _PROXY_ID_SHAPE.match(proxy_id):
-                continue
-            if not isinstance(event, str) or not event[:32]:
-                continue
-            history.append({"id": proxy_id, "event": event[:32]})
     state: dict[str, Any] = {
-        "active_id": active if isinstance(active, str) and _PROXY_ID_SHAPE.match(active) else None,
-        "burned": burned,
-        "history": history,
+        "active_id": _state_proxy_id(raw.get("active_id")),
+        "burned": _sanitize_burned(raw.get("burned")),
+        "history": _sanitize_history(raw.get("history")),
     }
-    mode = raw.get("mode")
-    if isinstance(mode, str) and mode in _STATE_MODES:
+    mode = contract.safe_routing(raw.get("mode"))
+    if mode is not None:
         state["mode"] = mode
     kind = raw.get("caido_kind")
     if isinstance(kind, str) and kind in _STATE_KINDS:
         state["caido_kind"] = kind
     upstream = raw.get("caido_upstream_id")
-    if isinstance(upstream, str) and _UPSTREAM_ID_SHAPE.match(upstream):
+    if isinstance(upstream, str) and contract.UPSTREAM_ID.match(upstream):
         state["caido_upstream_id"] = upstream
     return state
 
@@ -253,7 +299,9 @@ async def _write_state(session: Any, state: dict[str, Any]) -> None:
     await session.write(Path(_STATE_PATH), io.BytesIO(body))
 
 
-async def _apply(session: Any, client: Any, proxy: ProxyEndpoint, state: dict[str, Any]) -> dict[str, Any]:
+async def _apply(
+    session: Any, client: Any, proxy: ProxyEndpoint, state: dict[str, Any]
+) -> dict[str, Any]:
     """Route the scan through ``proxy`` by giving Caido that upstream proxy.
 
     Fails closed: a scan that asked for a pool proxy is never silently moved to
@@ -322,8 +370,12 @@ async def rotate_selection(
     """Burn the active proxy and apply the next live one.
 
     Shared by the ``proxy_pool_rotate`` tool and the automatic block watcher.
-    Raises :class:`ProxyPoolError` once every advertised proxy is burned.
+    Raises :class:`PoolExhaustedError` once every advertised proxy is burned, or
+    :class:`PoolExhaustedStopError` when the operator's policy is to stop.
     """
+    if contract.safe_rotate_reason(reason) is None:
+        msg = "Unknown rotation reason; use blocked, dead or block:<signal>"
+        raise ProxyPoolError(msg)
     status = await _fetch(session)
     state = await _read_state(session)
     active = state.get("active_id")
@@ -343,16 +395,27 @@ async def rotate_selection(
         # Only claim direct egress when Caido confirmed the upstream is gone.
         state["mode"] = "direct" if removed else "unverified"
         await _write_state(session, state)
-        _record("exhausted", agent_id, None, None, None)
+        routing = state["mode"]
+        _record("exhausted", agent_id, None, None, None, routing=routing)
+        if _on_exhaust_policy() == "direct":
+            msg = (
+                "Every advertised proxy has been used; the pool is exhausted and no "
+                f"further rotation is possible. Continuing on {routing} egress as the "
+                "operator configured."
+            )
+            raise PoolExhaustedError(msg, routing=routing)
         msg = (
-            "Every advertised proxy has been used; the pool is exhausted and no "
-            "further rotation is possible"
+            "Every advertised proxy has been used; the pool is exhausted. Stopping "
+            "the scan: no authorized pool egress remains. Set "
+            "STRIX_PROXY_POOL_ON_EXHAUST=direct to continue on direct egress "
+            "instead."
         )
-        raise PoolExhaustedError(msg)
+        raise PoolExhaustedStopError(msg, routing=routing, stop=True)
     await _apply(session, client, chosen, state)
     state["active_id"] = chosen.proxy_id
     history = state.get("history") or []
-    history.append({"id": chosen.proxy_id, "event": f"rotated:{reason}", "from": active})
+    history_event = f"rotated:{reason}"
+    history.append({"id": chosen.proxy_id, "event": history_event})
     state["history"] = history[-100:]
     await _write_state(session, state)
     return {
@@ -362,9 +425,7 @@ async def rotate_selection(
         "exit_ip": chosen.exit_ip,
         "routing": state.get("mode"),
         "burned": burned,
-        "remaining": [
-            proxy.proxy_id for proxy in status.alive if proxy.proxy_id not in burned
-        ],
+        "remaining": [proxy.proxy_id for proxy in status.alive if proxy.proxy_id not in burned],
     }
 
 
@@ -413,7 +474,14 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
     history.append({"id": proxy.proxy_id, "event": "selected"})
     state["history"] = history[-100:]
     await _write_state(session, state)
-    _record("select", _agent_id(ctx), proxy.proxy_id, proxy.exit_ip, None)
+    _record(
+        "select",
+        _agent_id(ctx),
+        proxy.proxy_id,
+        proxy.exit_ip,
+        None,
+        routing=routing.get("mode"),
+    )
     return json.dumps(
         {
             "active": proxy.proxy_id,
@@ -421,8 +489,7 @@ async def proxy_pool_use(ctx: RunContextWrapper, proxy_id: str) -> str:
             "exit_ip": proxy.exit_ip,
             "routing": routing.get("mode"),
             "note": (
-                "Every request now leaves through this proxy via Caido, so it stays "
-                "in the sitemap."
+                "Every request now leaves through this proxy via Caido, so it stays in the sitemap."
             ),
         },
         indent=2,
@@ -440,8 +507,26 @@ async def proxy_pool_rotate(ctx: RunContextWrapper, reason: str = "blocked") -> 
     """
     session = _session(ctx)
     client = await _caido_client(ctx)
-    payload = await rotate_selection(session, reason, client, _agent_id(ctx))
-    _record("rotate", _agent_id(ctx), payload.get("active"), payload.get("exit_ip"), reason)
+    if reason not in ("blocked", "dead"):
+        msg = "Unknown rotation reason; use blocked or dead"
+        raise ProxyPoolError(msg)
+    try:
+        payload = await rotate_selection(session, reason, client, _agent_id(ctx))
+    except PoolExhaustedStopError as error:
+        # Remember the decision so the next model turn stops the scan instead of
+        # letting the agent work around a spent pool.
+        inner = ctx.context if isinstance(ctx.context, dict) else None
+        if inner is not None:
+            inner[contract.PROXY_STOP_KEY] = str(error)
+        raise
+    _record(
+        "rotate",
+        _agent_id(ctx),
+        payload.get("active"),
+        payload.get("exit_ip"),
+        reason,
+        routing=payload.get("routing"),
+    )
     return json.dumps(payload, indent=2)
 
 

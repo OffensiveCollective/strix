@@ -68,10 +68,7 @@ def test_credentials_never_appear_in_masked_forms_or_repr() -> None:
 
 
 def test_mask_keeps_scheme_host_and_port() -> None:
-    assert (
-        mask_proxy_url("socks5://operator:hunter2@192.0.2.10:1338")
-        == "socks5://192.0.2.10:1338"
-    )
+    assert mask_proxy_url("socks5://operator:hunter2@192.0.2.10:1338") == "socks5://192.0.2.10:1338"
 
 
 def test_socks5_promotes_to_socks5h_for_remote_dns() -> None:
@@ -170,8 +167,42 @@ def test_current_outside_the_proxy_contract_is_dropped(current: str) -> None:
 
 
 def test_current_with_credentials_is_masked_not_dropped() -> None:
-    status = parse_status(
-        {"proxies": [], "live": {}, "current": "socks5://u:p@192.0.2.10:1080"}
-    )
+    status = parse_status({"proxies": [], "live": {}, "current": "socks5://u:p@192.0.2.10:1080"})
 
     assert status.current_masked == "socks5://192.0.2.10:1080"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://[::1",
+        "socks5://[not-an-ipv6",
+        "http://[::1]:99999",
+        "socks5://192.0.2.10:1080/extra/path?x=1#frag",
+        "socks5://192.0.2.10:1080/secret",
+    ],
+)
+def test_malformed_or_pathed_urls_never_raise_and_smuggle_nothing(value: str) -> None:
+    status = parse_status(
+        {"proxies": [{"url": value}], "live": {value: {"ok": True}}, "current": value}
+    )
+
+    assert status.proxies == ()
+    assert status.current_masked is None
+    assert "extra" not in repr(status)
+    assert "secret" not in repr(status)
+
+
+def test_proxy_entry_requires_the_advertised_shape() -> None:
+    status = parse_status(
+        {
+            "proxies": [
+                {"url": "socks5://u:p@192.0.2.10:1080"},
+                {"url": "http://u:p@192.0.2.11:3128/path"},
+                {"url": "not-a-url"},
+            ],
+            "live": {},
+        }
+    )
+
+    assert [proxy.proxy_id for proxy in status.proxies] == ["192.0.2.10:1080"]

@@ -1124,22 +1124,6 @@ def record_tool_call(
     )
 
 
-_PROXY_EVENTS = frozenset({"select", "rotate", "exhausted"})
-_PROXY_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_PROXY_ID = re.compile(r"^[A-Za-z0-9.-]{1,64}:\d{1,5}$")
-_PROXY_REASONS = frozenset({"blocked", "dead"})
-_PROXY_BLOCK_REASON = re.compile(r"^block:[a-z0-9_]{1,32}$")
-
-
-def _safe_reason(reason: object) -> str | None:
-    """Return a reason from the closed set this report understands."""
-    if not isinstance(reason, str):
-        return None
-    if reason in _PROXY_REASONS or _PROXY_BLOCK_REASON.match(reason):
-        return reason
-    return None
-
-
 def record_proxy_event(
     *,
     event: str,
@@ -1147,6 +1131,7 @@ def record_proxy_event(
     proxy_id: str | None,
     exit_ip: str | None = None,
     reason: str | None = None,
+    routing: str | None = None,
 ) -> None:
     """One egress-proxy change, kept in run.json's ``proxy_pool``.
 
@@ -1154,21 +1139,18 @@ def record_proxy_event(
     field that arrives unvalidated could carry a credential or arbitrary text
     from the environment; none of these fields is ever a proxy URL.
     """
-    import ipaddress
+    from strix.tools.proxy_pool import contract
 
-    if event not in _PROXY_EVENTS:
+    if event not in contract.AUDIT_EVENTS:
         return
-    safe_agent = agent_id if isinstance(agent_id, str) and _PROXY_TOKEN.match(agent_id) else None
-    safe_proxy = (
-        proxy_id if isinstance(proxy_id, str) and _PROXY_ID.match(proxy_id) else None
+    safe_agent = (
+        agent_id if isinstance(agent_id, str) and contract.AGENT_ID.match(agent_id) else None
     )
-    safe_reason = _safe_reason(reason)
-    safe_exit: str | None = None
-    if isinstance(exit_ip, str):
-        try:
-            safe_exit = str(ipaddress.ip_address(exit_ip.strip()))
-        except ValueError:
-            safe_exit = None
+    safe_proxy = (
+        proxy_id if isinstance(proxy_id, str) and contract.PROXY_ID.match(proxy_id) else None
+    )
+    safe_reason = contract.safe_rotate_reason(reason)
+    safe_routing = contract.safe_routing(routing)
     report_state = get_global_report_state()
     if report_state is None:
         return
@@ -1178,8 +1160,9 @@ def record_proxy_event(
             "event": event,
             "agent_id": safe_agent,
             "proxy_id": safe_proxy,
-            "exit_ip": safe_exit,
+            "exit_ip": contract.safe_ip(exit_ip),
             "reason": safe_reason,
+            "routing": safe_routing,
         }
     )
 

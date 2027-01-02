@@ -48,18 +48,66 @@ _CAIDO_FAILURE = re.compile(
 
 # A single match is decisive: these bodies are served instead of the resource.
 _DECISIVE: tuple[tuple[BlockSignal, re.Pattern[str]], ...] = (
-    (BlockSignal.CDN_INTERSTITIAL, re.compile(r"just a moment|checking your browser|attention required|cf-error-details|cf_chl_", re.I)),
-    (BlockSignal.ACCESS_DENIED, re.compile(r"access denied|request blocked|blocked by|you have been blocked|forbidden: you don", re.I)),
-    (BlockSignal.CAPTCHA, re.compile(r"captcha|are you a robot|recaptcha|hcaptcha|g-recaptcha", re.I)),
+    (
+        BlockSignal.CDN_INTERSTITIAL,
+        re.compile(
+            r"just a moment|checking your browser|attention required"
+            r"|cf-error-details|cf_chl_",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.ACCESS_DENIED,
+        re.compile(
+            r"access denied|request blocked|blocked by|you have been blocked"
+            r"|forbidden: you don",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.CAPTCHA,
+        re.compile(r"captcha|are you a robot|recaptcha|hcaptcha|g-recaptcha", re.I),
+    ),
 )
 
 # These are ambient: one hit means nothing, a burst does.
 _AMBIENT: tuple[tuple[BlockSignal, re.Pattern[str]], ...] = (
-    (BlockSignal.FORBIDDEN, re.compile(r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?403\b|status(?: code)?[: ]+403|\b403 forbidden\b", re.I)),
-    (BlockSignal.RATE_LIMITED, re.compile(r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?429\b|status(?: code)?[: ]+429|too many requests|rate limit(?:ed| exceeded)", re.I)),
-    (BlockSignal.UNAVAILABLE, re.compile(r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?503\b|status(?: code)?[: ]+503|service (?:temporarily )?unavailable", re.I)),
-    (BlockSignal.PROXY_REFUSED, re.compile(r"proxy connect aborted|curl: \(5[67]\)|connection refused|proxy error|cannot connect to proxy", re.I)),
-    (BlockSignal.PROXY_TIMEOUT, re.compile(r"curl: \(28\)|operation timed out|proxy.*timed out", re.I)),
+    (
+        BlockSignal.FORBIDDEN,
+        re.compile(
+            r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?403\b|status(?: code)?[: ]+403"
+            r"|\b403 forbidden\b",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.RATE_LIMITED,
+        re.compile(
+            r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?429\b|status(?: code)?[: ]+429"
+            r"|too many requests|rate limit(?:ed| exceeded)",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.UNAVAILABLE,
+        re.compile(
+            r"(?:^|\s)(?:http/\d(?:\.\d)?\s+)?503\b|status(?: code)?[: ]+503"
+            r"|service (?:temporarily )?unavailable",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.PROXY_REFUSED,
+        re.compile(
+            r"proxy connect aborted|curl: \(5[67]\)|connection refused"
+            r"|proxy error|cannot connect to proxy",
+            re.I,
+        ),
+    ),
+    (
+        BlockSignal.PROXY_TIMEOUT,
+        re.compile(r"curl: \(28\)|operation timed out|proxy.*timed out", re.I),
+    ),
 )
 
 

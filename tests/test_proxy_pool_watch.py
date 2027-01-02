@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from strix.tools.proxy_pool.contract import BLOCK_SIGNALS
 from strix.tools.proxy_pool.watch import (
     SIGNAL_BURST_THRESHOLD,
     BlockKind,
@@ -110,6 +111,10 @@ def test_caido_upstream_failure_rotates_immediately() -> None:
     assert hit[0] is BlockSignal.CAIDO_UPSTREAM_FAILURE
     assert hit[1] is BlockKind.PROXY_FAILURE
     assert ProxyWatch().observe(page) is BlockSignal.CAIDO_UPSTREAM_FAILURE
+
+
+def test_contract_signals_match_the_enum() -> None:
+    assert set(BLOCK_SIGNALS) == {signal.value for signal in BlockSignal}
 
 
 def test_plain_502_from_a_target_is_not_a_caido_failure() -> None:

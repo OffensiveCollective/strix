@@ -97,18 +97,14 @@ def _input_for(proxy: ProxyEndpoint) -> dict[str, Any]:
         "denylist": [],
     }
     if parts.username:
-        payload["auth"] = {
-            "basic": {"username": parts.username, "password": parts.password or ""}
-        }
+        payload["auth"] = {"basic": {"username": parts.username, "password": parts.password or ""}}
     if _kind(proxy) == "socks":
         # Resolve names at the proxy so DNS never leaks through the sandbox.
         payload["includeDns"] = True
     return payload
 
 
-async def apply(
-    client: Any, proxy: ProxyEndpoint, upstream_id: str | None
-) -> dict[str, Any]:
+async def apply(client: Any, proxy: ProxyEndpoint, upstream_id: str | None) -> dict[str, Any]:
     """Create or update the pool upstream in Caido and return its identity."""
     kind = _kind(proxy)
     input_payload = _input_for(proxy)

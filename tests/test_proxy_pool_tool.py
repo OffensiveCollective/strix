@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
-from strix.tools.proxy_pool import tool
+from strix.tools.proxy_pool import panel_client, tool
+from strix.tools.proxy_pool.caido_upstream import CaidoUpstreamError
 from strix.tools.proxy_pool.panel_client import parse_status
 
 
@@ -57,7 +58,7 @@ class FakeSession:
     commands: list[tuple[str, ...]] = field(default_factory=list)
     panel: bytes = b""
 
-    async def exec(self, *argv: str, **kwargs: Any) -> Result:
+    async def exec(self, *argv: str, **_kwargs: Any) -> Result:
         self.commands.append(argv)
         if argv[0] == "curl":
             return Result(self.panel or json.dumps(PANEL).encode())
@@ -86,9 +87,8 @@ def session() -> FakeSession:
 @pytest.fixture(autouse=True)
 def _reset_pool_state(monkeypatch: pytest.MonkeyPatch) -> None:
     tool._ACTIVE_SESSIONS.clear()
-    # Force the sandbox inventory path so these tests never touch a real panel.
-    from strix.tools.proxy_pool import panel_client
 
+    # Force the sandbox inventory path so these tests never touch a real panel.
     def _unreachable(*_args: Any, **_kwargs: Any) -> Any:
         raise panel_client.PanelUnavailableError("no panel in tests")
 
@@ -124,8 +124,6 @@ def test_apply_fails_closed_when_caido_refuses(
     state: dict[str, Any] = {}
 
     async def _refuse(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        from strix.tools.proxy_pool.caido_upstream import CaidoUpstreamError
-
         raise CaidoUpstreamError("nope")
 
     monkeypatch.setattr(tool.caido_upstream, "apply", _refuse)
@@ -181,7 +179,7 @@ def test_summary_never_exposes_credentials() -> None:
 
 def test_missing_sandbox_session_fails_closed() -> None:
     class Ctx:
-        context: dict[str, Any] = {}
+        context: ClassVar[dict[str, Any]] = {}
 
     with pytest.raises(tool.ProxyPoolError):
         tool._session(Ctx())
@@ -192,7 +190,13 @@ def test_state_with_unexpected_content_is_sanitized() -> None:
         {
             "active_id": "socks5://u:p@192.0.2.10:1080",
             "burned": ["192.0.2.11:3128", "not-an-id", 7],
-            "history": [{"id": "192.0.2.11:3128", "event": "selected"}, {"bad": True}],
+            "history": [
+                {"id": "192.0.2.11:3128", "event": "selected"},
+                {"id": "192.0.2.11:3128", "event": "rotated:blocked"},
+                {"id": "192.0.2.11:3128", "event": "<script>alert(1)</script>"},
+                {"id": "192.0.2.11:3128", "event": "rotated:made-up"},
+                {"bad": True},
+            ],
             "mode": "profile",
             "caido_upstream_id": "../etc",
             "caido_kind": "http",
@@ -202,7 +206,10 @@ def test_state_with_unexpected_content_is_sanitized() -> None:
 
     assert cleaned["active_id"] is None, "a URL is not a proxy id"
     assert cleaned["burned"] == ["192.0.2.11:3128"]
-    assert cleaned["history"] == [{"id": "192.0.2.11:3128", "event": "selected"}]
+    assert cleaned["history"] == [
+        {"id": "192.0.2.11:3128", "event": "selected"},
+        {"id": "192.0.2.11:3128", "event": "rotated:blocked"},
+    ], "only events from the closed set survive"
     assert "mode" not in cleaned, "profile is no longer a routing mode"
     assert "caido_upstream_id" not in cleaned
     assert cleaned["caido_kind"] == "http"
@@ -220,7 +227,10 @@ def test_exhaustion_raises_a_distinct_error_and_records_it(
     session.files[tool._STATE_PATH] = json.dumps(burned_state).encode()
 
     recorded: list[dict[str, Any]] = []
-    monkeypatch.setattr(tool, "_record", lambda *args: recorded.append({"args": args}))
+    monkeypatch.setattr(
+        tool, "_record", lambda *args, **kwargs: recorded.append({"args": args, **kwargs})
+    )
+    monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "direct")
 
     async def _clear(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -231,6 +241,7 @@ def test_exhaustion_raises_a_distinct_error_and_records_it(
         run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
 
     assert recorded and recorded[0]["args"][0] == "exhausted"
+    assert recorded[0]["routing"] == "direct"
     state = run(tool._read_state(session))
     assert state["active_id"] is None
     assert state["mode"] == "direct", "only claim direct egress when Caido confirmed"
@@ -247,7 +258,8 @@ def test_exhaustion_marks_routing_unverified_when_caido_cannot_clear(
             "history": [],
         }
     ).encode()
-    monkeypatch.setattr(tool, "_record", lambda *args: None)
+    monkeypatch.setattr(tool, "_record", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "direct")
 
     async def _clear(*_args: Any, **_kwargs: Any) -> bool:
         return False
@@ -258,3 +270,38 @@ def test_exhaustion_marks_routing_unverified_when_caido_cannot_clear(
         run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
 
     assert run(tool._read_state(session))["mode"] == "unverified"
+
+
+def test_exhaustion_stops_the_scan_under_the_default_policy(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.files[tool._STATE_PATH] = json.dumps(
+        {
+            "active_id": "192.0.2.10:1080",
+            "burned": ["192.0.2.11:3128", "192.0.2.12:1080"],
+            "history": [],
+        }
+    ).encode()
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        tool, "_record", lambda *args, **kwargs: recorded.append({"args": args, **kwargs})
+    )
+    monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "stop")
+
+    async def _clear(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(tool.caido_upstream, "clear", _clear)
+
+    with pytest.raises(tool.PoolExhaustedStopError) as caught:
+        run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
+
+    assert caught.value.stop is True
+    assert caught.value.routing == "direct"
+    assert recorded and recorded[0]["args"][0] == "exhausted"
+    assert recorded[0]["routing"] == "direct"
+
+
+def test_unknown_rotation_reason_is_rejected(session: FakeSession) -> None:
+    with pytest.raises(tool.ProxyPoolError):
+        run(tool.rotate_selection(session, "made-up", object(), "agent-1"))
