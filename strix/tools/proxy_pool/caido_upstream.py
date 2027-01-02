@@ -50,6 +50,10 @@ _DELETE = {
     "socks": "mutation($id: ID) { deleteUpstreamProxySocks(id: $id) { deletedProxyId } }",
     "http": "mutation($id: ID) { deleteUpstreamProxyHttp(id: $id) { deletedProxyId } }",
 }
+_DELETE_RESULT = {
+    "socks": "deleteUpstreamProxySocks",
+    "http": "deleteUpstreamProxyHttp",
+}
 _PAYLOAD = {
     "socks": ("createUpstreamProxySocks", "updateUpstreamProxySocks"),
     "http": ("createUpstreamProxyHttp", "updateUpstreamProxyHttp"),
@@ -128,21 +132,26 @@ async def apply(client: Any, proxy: ProxyEndpoint, upstream_id: str | None) -> d
 async def clear(client: Any, upstream_id: str | None, kind: str | None) -> bool:
     """Remove the pool upstream, reporting only a positive confirmation.
 
-    ``True`` means Caido named the upstream it deleted. An empty or ambiguous
-    answer, or not having an upstream id to ask about, is *not* evidence that the
-    egress left the pool, so it reports ``False`` and the caller must stay on
-    ``unverified``.
+    ``True`` means Caido named *this* upstream as deleted. An empty answer, a
+    different id, a payload for the other upstream kind, an unexpected field
+    type, or not having an id to ask about is *not* evidence that the egress left
+    the pool: it reports ``False`` and the caller must stay on ``unverified``.
     """
     if not upstream_id:
         return False
-    mutation = _DELETE.get(kind or "socks")
-    if mutation is None:
+    kind_key = kind or "socks"
+    mutation = _DELETE.get(kind_key)
+    result_key = _DELETE_RESULT.get(kind_key)
+    if mutation is None or result_key is None:
         return False
     try:
         data = await _execute(client, mutation, {"id": upstream_id})
     except CaidoUpstreamError:
         logger.debug("could not remove the pool upstream from Caido")
         return False
-    payload = data.get("deleteUpstreamProxySocks") or data.get("deleteUpstreamProxyHttp")
-    deleted = (payload or {}).get("deletedProxyId")
-    return isinstance(deleted, str) and bool(deleted)
+    payload = data.get(result_key)
+    if not isinstance(payload, dict):
+        return False
+    deleted = payload.get("deletedProxyId")
+    # Only the exact id that was asked for counts as confirmation.
+    return isinstance(deleted, str) and deleted == upstream_id

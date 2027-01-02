@@ -316,6 +316,21 @@ async def _write_state(session: Any, state: dict[str, Any]) -> None:
     await session.write(Path(_STATE_PATH), io.BytesIO(body))
 
 
+async def _persist_quietly(session: Any, state: dict[str, Any]) -> bool:
+    """Persist the pool state, reporting whether it worked instead of raising.
+
+    Used where the state file is auxiliary to a decision that must not depend on
+    it — exhaustion, above all: losing the authorized egress has to stop the
+    scan even when the sandbox filesystem refuses the write.
+    """
+    try:
+        await _write_state(session, state)
+    except (OSError, ProxyPoolError) as error:
+        logger.warning("could not persist the pool state: %s", type(error).__name__)
+        return False
+    return True
+
+
 async def _apply(
     session: Any, client: Any, proxy: ProxyEndpoint, state: dict[str, Any]
 ) -> dict[str, Any]:
@@ -418,7 +433,10 @@ async def rotate_selection(
             # Stop first, tear down later: the egress configuration is left
             # exactly as it is so no request can slip out through a route the
             # operator did not authorize while the scan is being shut down.
-            await _write_state(session, state)
+            # Persisting the burned list is auxiliary: the decision to stop must
+            # survive a storage failure, so a failed write is logged and the stop
+            # is raised anyway.
+            await _persist_quietly(session, state)
             routing = contract.safe_routing(state.get("mode")) or "unverified"
             _record(
                 "exhausted",
@@ -445,7 +463,7 @@ async def rotate_selection(
         state["caido_kind"] = None
         # Only claim direct egress when Caido confirmed the upstream is gone.
         state["mode"] = "direct" if removed else "unverified"
-        await _write_state(session, state)
+        await _persist_quietly(session, state)
         routing = state["mode"]
         _record("exhausted", agent_id, None, None, None, routing=routing)
         msg = (

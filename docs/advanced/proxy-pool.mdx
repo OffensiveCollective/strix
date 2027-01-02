@@ -149,7 +149,7 @@ the rotation itself, whichever caller triggered it, and it carries the confirmed
 directly only when that was confirmed; otherwise it says the routing is
 unverified. Under `stop` the scan ends instead of receiving a notice.
 
-Two details matter for the stop to be real:
+Three details matter for the stop to be real:
 
 - **The stop is scan-wide.** The flag lives on the coordinator, which every agent
   shares by reference, not on one agent's context — sub-agents start from a copy
@@ -158,8 +158,12 @@ Two details matter for the stop to be real:
 - **The egress is not torn down before the stop.** Under `stop` the upstream is
   left exactly as it was, so no request can slip out through a route the
   operator did not authorize while the scan is shutting down. Removal happens
-  only under `direct`, and only when Caido answers with the id of the upstream it
-  deleted; an empty or ambiguous answer keeps the state `unverified`.
+  only under `direct`, and only when Caido answers with the exact id of the
+  upstream it deleted. An empty answer, a different id, a payload for the other
+  upstream kind, or an unexpected field type keeps the state `unverified`.
+- **The stop does not depend on the state file.** Persisting the burned list is
+  auxiliary: if the sandbox filesystem refuses the write, the failure is logged
+  and the scan stops anyway.
 
 ## Sandbox state
 

@@ -309,6 +309,57 @@ def test_unknown_rotation_reason_is_rejected(session: FakeSession) -> None:
         run(tool.rotate_selection(session, "made-up", object(), "agent-1"))
 
 
+def test_stop_survives_a_failed_state_write(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.files[tool._STATE_PATH] = json.dumps(
+        {
+            "active_id": "192.0.2.10:1080",
+            "burned": ["192.0.2.11:3128", "192.0.2.12:1080"],
+            "history": [],
+        }
+    ).encode()
+    monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "stop")
+    monkeypatch.setattr(tool, "_record", lambda *_args, **_kwargs: None)
+
+    async def _broken(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tool, "_write_state", _broken)
+    tool.mark_pool_active(session)
+
+    with pytest.raises(tool.PoolExhaustedStopError):
+        run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
+
+
+def test_direct_policy_survives_a_failed_state_write(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.files[tool._STATE_PATH] = json.dumps(
+        {
+            "active_id": "192.0.2.10:1080",
+            "burned": ["192.0.2.11:3128", "192.0.2.12:1080"],
+            "history": [],
+        }
+    ).encode()
+    monkeypatch.setattr(tool, "_on_exhaust_policy", lambda: "direct")
+    monkeypatch.setattr(tool, "_record", lambda *_args, **_kwargs: None)
+
+    async def _broken(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    async def _no_confirmation(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(tool, "_write_state", _broken)
+    monkeypatch.setattr(tool.caido_upstream, "clear", _no_confirmation)
+
+    with pytest.raises(tool.PoolExhaustedError) as caught:
+        run(tool.rotate_selection(session, "blocked", object(), "agent-1"))
+
+    assert caught.value.routing == "unverified"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
